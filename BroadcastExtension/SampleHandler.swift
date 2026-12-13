@@ -31,6 +31,8 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var connectStarted: CFTimeInterval = 0
     private var broadcastStart: CFTimeInterval = 0
     private var lastLinkError = ""
+    /// 最後一次收到主程式任何訊息的時間（主程式每收到一次心跳就回一個 ack）
+    private var lastFromApp: CFTimeInterval = 0
     private var heartbeat: DispatchSourceTimer?
     private var frameCount = 0
     private var attempts = 0
@@ -55,6 +57,14 @@ class SampleHandler: RPBroadcastSampleHandler {
     private func tick() {
         let now = CACurrentMediaTime()
         if connected {
+            // 連線表面上還在，但主程式 5 秒沒回話：多半是主程式在背景被系統暫停、連線被收回。
+            // 不等系統通知，直接關掉重連，主程式恢復後馬上就能連回來。
+            if now - lastFromApp > 5 {
+                pendingLogs.append("主程式 \(Int(now - lastFromApp)) 秒沒有回應，擴充重新連線")
+                dropConnection()
+                connect()
+                return
+            }
             lock.lock(); let n = frameCount; lock.unlock()
             client?.send(LinkMessage(type: "heartbeat", mem: currentMemoryMB(), frames: n))
             return
@@ -94,28 +104,46 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
+    /// 從任何執行緒送訊息給主程式（client 只在 Link.queue 上讀寫）
+    private func sendToApp(_ m: LinkMessage) {
+        Link.queue.async { self.client?.send(m) }
+    }
+
+    /// 關掉目前的連線（在 Link.queue 上呼叫）
+    private func dropConnection() {
+        connected = false
+        let c = client
+        client = nil
+        c?.cancel()
+    }
+
     private func connect() {
         connectStarted = CACurrentMediaTime()
         attempts += 1
         let c = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Link.port)!, using: .tcp)
         let lc = LinkConnection(c)
-        lc.onMessage = { [weak self] m in self?.handle(m) }
+        lc.onMessage = { [weak self] m in
+            self?.lastFromApp = CACurrentMediaTime()
+            self?.handle(m)
+        }
         lc.onState = { [weak self, weak lc] st in
-            guard let self else { return }
+            // 舊的連線晚到的狀態不要影響目前這條
+            guard let self, let lc, self.client === lc else { return }
             switch st {
             case .ready:
                 self.connected = true
+                self.lastFromApp = CACurrentMediaTime()
                 self.everConnected = true
                 self.lastLinkError = ""
                 self.lock.lock(); let n = self.frameCount; self.lock.unlock()
-                lc?.send(LinkMessage(type: "hello", mem: currentMemoryMB(), frames: n))
+                lc.send(LinkMessage(type: "hello", mem: currentMemoryMB(), frames: n))
                 let secs = Int(CACurrentMediaTime() - self.broadcastStart)
-                lc?.send(LinkMessage(type: "log", info: "擴充連上主程式（啟動後 \(secs) 秒、第 \(self.attempts) 次嘗試）"))
-                for l in self.pendingLogs { lc?.send(LinkMessage(type: "log", info: l)) }
+                lc.send(LinkMessage(type: "log", info: "擴充連上主程式（啟動後 \(secs) 秒、第 \(self.attempts) 次嘗試）"))
+                for l in self.pendingLogs { lc.send(LinkMessage(type: "log", info: l)) }
                 self.pendingLogs.removeAll()
                 // 重新連上時補送最新結果
                 if !self.lastParagraphs.isEmpty {
-                    lc?.send(LinkMessage(type: "ocr", paragraphs: self.lastParagraphs, lang: self.lastLang))
+                    lc.send(LinkMessage(type: "ocr", paragraphs: self.lastParagraphs, lang: self.lastLang))
                 }
             case .failed(let e), .waiting(let e):
                 if self.lastLinkError != e.localizedDescription {
@@ -124,11 +152,10 @@ class SampleHandler: RPBroadcastSampleHandler {
                 self.lastLinkError = e.localizedDescription
                 fallthrough
             case .cancelled:
-                self.connected = false
-                if self.client === lc {
-                    self.client = nil
-                    lc?.cancel()
+                if self.connected {
+                    self.pendingLogs.append("和主程式的連線斷了，重新連線中")
                 }
+                self.dropConnection()
             default: break
             }
         }
@@ -185,11 +212,11 @@ class SampleHandler: RPBroadcastSampleHandler {
                     let w = min(1170, CGFloat(CVPixelBufferGetWidth(pb)))
                     let jpg = self.jpeg(pb, o, width: w, quality: 0.8)
                     self.lock.lock(); if let jpg { self.lastCapture = jpg }; self.lock.unlock()
-                    self.client?.send(LinkMessage(type: "captured", image: jpg, region: r,
+                    self.sendToApp(LinkMessage(type: "captured", image: jpg, region: r,
                                                   mem: currentMemoryMB(), appOCR: true))
                 } else {
                     // 先通知主程式「開始辨識」：如果擴充在辨識時被系統關掉，主程式才知道原因
-                    self.client?.send(LinkMessage(type: "ocrStart", mem: currentMemoryMB()))
+                    self.sendToApp(LinkMessage(type: "ocrStart", mem: currentMemoryMB()))
                     var blocks: [OCRBlock] = []
                     do {
                         let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
@@ -202,7 +229,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                     let jpg = self.jpeg(pb, o, width: 720, quality: 0.7)
                     let lang = TextOCR.detectLang(blocks.map(\.text).joined(separator: "\n"))
                     self.lock.lock(); if let jpg { self.lastCapture = jpg }; self.lock.unlock()
-                    self.client?.send(LinkMessage(type: "captured", lang: lang, image: jpg, region: r, blocks: blocks,
+                    self.sendToApp(LinkMessage(type: "captured", lang: lang, image: jpg, region: r, blocks: blocks,
                                                   mem: currentMemoryMB(), ms: ms))
                 }
             }
@@ -267,7 +294,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         lastParagraphs = paragraphs
         lastLang = TextOCR.detectLang(joined)
         if connected {
-            client?.send(LinkMessage(type: "ocr", paragraphs: paragraphs, lang: lastLang))
+            sendToApp(LinkMessage(type: "ocr", paragraphs: paragraphs, lang: lastLang))
         } else {
             lastSentText = ""   // 沒送出，下次再送
         }

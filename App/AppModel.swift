@@ -31,6 +31,7 @@ final class AppModel: ObservableObject {
     let server = LinkServer()
     let translator = Translator()
     let pip = PiPManager()
+    let keepAlive = KeepAlive()
 
     @Published var config = ExtConfig()
     @Published var snapshot: UIImage?
@@ -38,11 +39,18 @@ final class AppModel: ObservableObject {
     @Published var original = ""
     @Published var translated = ""
     @Published var now = Date()
-    @Published var busy = false
-    /// 主程式這端的連線狀態（例如「等待廣播連線」、「連接埠開啟失敗：…」）
-    @Published var linkStatus = "啟動中…" {
-        didSet { if linkStatus != oldValue { Diag.log("主程式連接埠：\(linkStatus)") } }
+    @Published var busy = false {
+        didSet { if busy { beginBackgroundTime() } else { endBackgroundTime() } }
     }
+    /// 主程式連接埠的狀態（例如「連接埠已開啟」、「連接埠開啟失敗：…」）。
+    /// 有沒有連上只看 broadcasting，這裡不寫「已連上」，免得兩邊說法互相矛盾。
+    @Published var linkStatus = "啟動中…" {
+        didSet { if linkStatus != oldValue { Diag.log("主程式：\(linkStatus)") } }
+    }
+    /// App 在背景時有沒有保持執行（播放靜音中）
+    @Published var keepAliveOn = false
+    /// App 在背景被系統暫停過幾次（應該是 0）
+    @Published var suspendCount = 0
 
     // 診斷頁用
     @Published var extFrames = 0
@@ -56,9 +64,16 @@ final class AppModel: ObservableObject {
     private var ocrPending = false
     private var wasBroadcasting = false
     private var lastTick = Date()
-    /// iPhone 正在錄影（多半是控制中心的螢幕錄影，存到照片），但不是我們的廣播
+    /// iPhone 正在錄影，但這次錄影從頭到尾都沒收到我們擴充的訊號（多半是控制中心的螢幕錄影，存到照片）
     @Published var otherRecording = false
     private var capturedSince: Date?
+    /// 這次錄影期間有沒有收到過我們擴充的訊號（有的話就是我們的廣播，只是連線暫時斷了）
+    private var sawExtThisCapture = false
+    /// 廣播訊號暫時斷掉時按的鍵：先記著，重新連上後馬上截取
+    private var pendingRegion: NormRect?
+    private var pendingSince: Date?
+    private var lastListenerRestart = Date.distantPast
+    private var bgTask: UIBackgroundTaskIdentifier = .invalid
     /// 暫時顯示在子母畫面的提示（例如還沒開始廣播）
     private var notice = ""
     /// 上一次按鍵截取並翻譯好的畫面
@@ -98,7 +113,9 @@ final class AppModel: ObservableObject {
     }
 
     var engine: Engine { Engine(rawValue: engineRaw) ?? .auto }
-    var broadcasting: Bool { now.timeIntervalSince(lastHeartbeat) < 6 }
+    /// 是否連上＝最近 6 秒內有沒有收到擴充的任何訊息。整個 App 只用這一個判斷。
+    /// 用現在的時間算，不用每秒更新的 now（App 剛從背景醒來時 now 可能是舊的）
+    var broadcasting: Bool { Date().timeIntervalSince(lastHeartbeat) < 6 }
     var preset: RegionPreset { RegionPreset.all.first { $0.id == presetID } ?? RegionPreset.all[0] }
 
     func start() {
@@ -119,11 +136,17 @@ final class AppModel: ObservableObject {
         server.onMessage = { [weak self] m in self?.handle(m) }
         server.onStatus = { [weak self] s in self?.linkStatus = s }
         server.onConnected = { [weak self] in self?.pushConfig(); self?.server.send(LinkMessage(type: "resend")) }
+        server.onDisconnected = { [weak self] why in
+            guard let self else { return }
+            Diag.log("和廣播擴充的連線斷了（\(why)），等它重新連上", .warn)
+        }
         server.start()
 
         pip.onPlay = { [weak self] in self?.playPressed() }
         pip.onPause = { [weak self] in self?.pausePressed() }
         pip.onSkip = { [weak self] d in self?.cyclePreset(d) }
+        // 子母畫面一要開就先保持背景執行，避免切到別的 App 後馬上被暫停
+        pip.onWillStart = { [weak self] in self?.updateKeepAlive(force: true) }
         applyPiPSize()
         pip.setup()
         pip.setPausedIcon(manualMode || config.paused)
@@ -139,25 +162,42 @@ final class AppModel: ObservableObject {
         let t = Date()
         let gap = t.timeIntervalSince(lastTick)
         if gap > 5 {
-            Diag.log("App 有 \(Int(gap)) 秒沒有執行（在背景被系統暫停）。子母畫面開著時應該不會這樣", .warn)
+            suspendCount += 1
+            Diag.log("App 有 \(Int(gap)) 秒沒有執行（在背景被系統暫停，\(keepAliveOn ? "背景保持執行中仍被暫停" : "當時沒有保持背景執行")）", .warn)
+            // 暫停期間系統可能收回了連接埠，表面上看不出來，直接重開
+            if !broadcasting { restartListener("App 剛從暫停中恢復") }
         }
         lastTick = t
         now = t
         let b = broadcasting
-        // 螢幕正在被錄，卻一直沒收到我們擴充的訊號 → 是別的錄影
-        if UIScreen.main.isCaptured && !b {
+        let captured = UIScreen.main.isCaptured
+        if captured {
             if capturedSince == nil { capturedSince = t }
         } else {
             capturedSince = nil
+            sawExtThisCapture = false
         }
-        let other = capturedSince.map { t.timeIntervalSince($0) > 8 } ?? false
+        // 螢幕正在被錄，這次錄影卻從來沒收到我們擴充的訊號 → 不是 PiP翻譯 的廣播
+        let other = captured && !b && !sawExtThisCapture && (capturedSince.map { t.timeIntervalSince($0) > 8 } ?? false)
         if other != otherRecording {
             otherRecording = other
             if other {
-                Diag.log("iPhone 正在錄影，但不是 PiP翻譯 的廣播（多半是控制中心的螢幕錄影，存到照片）", .error)
+                Diag.log("iPhone 正在錄影，但一直沒收到 PiP翻譯 擴充的訊號（多半是控制中心的螢幕錄影，存到照片）", .error)
             }
             refreshPiP()
         }
+        // 螢幕在錄、但收不到擴充訊號：每 4 秒重開一次連接埠，讓擴充連得回來
+        if captured && !b && t.timeIntervalSince(lastListenerRestart) > 4 {
+            restartListener(nil)
+        }
+        // 按了鍵但當時連線斷了：等 8 秒，還是連不回來才放棄
+        if let since = pendingSince, t.timeIntervalSince(since) > 8 {
+            pendingSince = nil
+            pendingRegion = nil
+            busy = false
+            failNotConnected("等了 8 秒，廣播還是沒有連回來")
+        }
+        updateKeepAlive(force: false)
         if b != wasBroadcasting {
             wasBroadcasting = b
             if b {
@@ -206,21 +246,26 @@ final class AppModel: ObservableObject {
     /// 截取目前畫面並翻譯（子母畫面 ▶ ⏪ ⏩、App 內按鈕都走這裡）
     /// region 沒給就用目前選的範圍
     func captureNow(_ region: NormRect? = nil) {
+        let r = region ?? preset.rect ?? customRegion
         guard broadcasting else {
-            Diag.log("要截取，但螢幕廣播沒有連線，沒辦法截圖", .error)
-            lastCaptureOK = false
-            lastCaptureText = "廣播未連線"
-            notice = otherRecording
-                ? "現在是 iPhone 的「螢幕錄影」（存到照片），不是翻譯用的廣播。點最上面的紅點停止錄影，再回 PiP翻譯 按「開始螢幕廣播」→ 選 PiP翻譯。"
-                : "螢幕廣播沒有在跑，翻不了。回到 PiP翻譯 按「開始螢幕廣播」→ 在清單裡選 PiP翻譯 → 開始直播。"
-            refreshPiP()
+            if UIScreen.main.isCaptured && !otherRecording {
+                // 螢幕還在錄（廣播多半還在跑），只是訊號暫時斷了：重開連接埠，等它連回來就馬上截取
+                Diag.log("按鍵時收不到廣播訊號（最後一次是 \(secondsSinceHeartbeat)），重新連線中，連上就截取", .warn)
+                pendingRegion = r
+                pendingSince = Date()
+                restartListener(nil)
+                notice = ""
+                busy = true
+                refreshPiP()
+                return
+            }
+            failNotConnected(UIScreen.main.isCaptured ? "錄影中，但不是 PiP翻譯 的廣播" : "螢幕沒有在廣播")
             return
         }
         notice = ""
         busy = true
         lastTranslateOK = nil
         refreshPiP()
-        let r = region ?? preset.rect ?? customRegion
         Diag.log("送出截取指令（\(region == NormRect.full ? "全螢幕" : preset.name)，\(appOCR ? "主程式辨識" : "擴充辨識")）")
         captureSentAt = Date()
         server.send(LinkMessage(type: "capture", region: r, appOCR: appOCR))
@@ -236,6 +281,49 @@ final class AppModel: ObservableObject {
             self.notice = "廣播沒有回應，請回到 PiP翻譯 確認「螢幕廣播」顯示已連線"
             self.refreshPiP()
         }
+    }
+
+    /// 廣播連不上時：記錄原因，在子母畫面告訴使用者怎麼做
+    private func failNotConnected(_ why: String) {
+        Diag.log("沒辦法截取：\(why)（最後收到擴充訊號：\(secondsSinceHeartbeat)）", .error)
+        lastCaptureOK = false
+        lastCaptureText = "廣播未連線"
+        notice = otherRecording
+            ? "iPhone 在錄影，但收不到 PiP翻譯 的訊號。如果開的是控制中心的「螢幕錄影」，點最上面的紅點停止，再回 PiP翻譯 按紅色按鈕 → 選 PiP翻譯。"
+            : "螢幕廣播沒有在跑，翻不了。回到 PiP翻譯 按紅色「開始螢幕廣播」→ 在清單裡選 PiP翻譯 → 開始直播。"
+        refreshPiP()
+    }
+
+    /// 例如「3 秒前」「還沒收到過」
+    var secondsSinceHeartbeat: String {
+        lastHeartbeat == .distantPast ? "還沒收到過" : "\(Int(Date().timeIntervalSince(lastHeartbeat))) 秒前"
+    }
+
+    private func restartListener(_ why: String?) {
+        lastListenerRestart = Date()
+        if let why { Diag.log("重新開啟連接埠（\(why)）") }
+        server.restart()
+    }
+
+    /// 子母畫面開著、廣播在跑、或正在等截取時，讓 App 在背景繼續執行
+    private func updateKeepAlive(force: Bool) {
+        let need = force || pip.isActive || broadcasting || UIScreen.main.isCaptured || pendingSince != nil
+        keepAlive.set(need)
+        keepAliveOn = keepAlive.running
+    }
+
+    /// 截取＋翻譯期間跟系統多要一點背景時間（保險，萬一靜音播放被別的 App 打斷）
+    private func beginBackgroundTime() {
+        guard bgTask == .invalid else { return }
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "capture") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackgroundTime() }
+        }
+    }
+
+    private func endBackgroundTime() {
+        guard bgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(bgTask)
+        bgTask = .invalid
     }
 
     /// 手動模式：⏩ 換到下一個範圍並翻譯，⏪ 用目前範圍再翻一次
@@ -280,7 +368,8 @@ final class AppModel: ObservableObject {
     func setForeground(_ fg: Bool) {
         if fg != config.appForeground { Diag.log(fg ? "回到 PiP翻譯 畫面" : "PiP翻譯 進入背景") }
         config.appForeground = fg
-        if fg { server.start() }
+        if fg && !broadcasting { restartListener("回到 App 時沒有連線") }
+        if !fg { updateKeepAlive(force: false) }
         pushConfig()
     }
 
@@ -310,10 +399,11 @@ final class AppModel: ObservableObject {
     var header: String {
         let mode: String
         if manualMode {
+            if pendingSince != nil { return "廣播訊號中斷，重新連線中…" }
             if busy { return "辨識中…" }
             if lastTranslateOK == false { return "翻譯失敗，顯示原文（詳見 App 的診斷記錄）" }
             if broadcasting { return "已連線　範圍：\(preset.name)" }
-            return otherRecording ? "錄影中，但不是 PiP翻譯 的廣播" : "螢幕廣播未連線"
+            return otherRecording ? "錄影中，但收不到 PiP翻譯 的訊號" : "螢幕廣播未連線"
         }
         mode = config.paused ? "已暫停" : "自動"
         return "範圍：\(preset.name)　\(mode)　左右鍵換範圍"
@@ -338,10 +428,13 @@ final class AppModel: ObservableObject {
     // MARK: - 收到擴充的資料
 
     private func handle(_ m: LinkMessage) {
+        if UIScreen.main.isCaptured { sawExtThisCapture = true }
         switch m.type {
         case "hello", "heartbeat":
             let wasDown = !broadcasting
             lastHeartbeat = Date()
+            // 回話給擴充：擴充 5 秒沒收到主程式的訊息就會自己重連
+            server.send(LinkMessage(type: "ack"))
             if let f = m.frames { extFrames = f }
             if let mm = m.mem {
                 if mm > 40 && extMem <= 40 { Diag.log(String(format: "擴充記憶體 %.0f MB，接近 50 MB 上限", mm), .warn) }
@@ -349,6 +442,13 @@ final class AppModel: ObservableObject {
             }
             if m.type == "hello" { Diag.log("擴充打招呼：已收到 \(m.frames ?? 0) 張畫面", .ok) }
             if wasDown && !notice.isEmpty { notice = ""; refreshPiP() }
+            if pendingSince != nil {
+                let r = pendingRegion
+                pendingSince = nil
+                pendingRegion = nil
+                Diag.log("廣播重新連上，執行剛才按的截取", .ok)
+                captureNow(r)
+            }
         case "log":
             if let t = m.info { Diag.log("擴充：" + t) }
         case "ocrStart":
@@ -470,7 +570,11 @@ final class AppModel: ObservableObject {
     private func noteTranslation(start: Date) {
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         let fail = translator.lastFailure
-        if fail.isEmpty {
+        if fail.isEmpty && translator.lastFromCache {
+            Diag.log("翻譯完成：這些句子之前翻過，直接用記住的結果（沒有連網），\(ms) 毫秒", .ok)
+            lastTranslateOK = true
+            lastTranslateText = "之前翻過，用記住的結果"
+        } else if fail.isEmpty {
             let warn = translator.lastError
             Diag.log("翻譯完成：\(translator.lastEngineUsed)，\(ms) 毫秒" + (warn.isEmpty ? "" : "（\(warn)）"), .ok)
             lastTranslateOK = true

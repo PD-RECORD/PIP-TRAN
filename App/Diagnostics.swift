@@ -77,7 +77,12 @@ struct DiagnosticsView: View {
                 row("子母畫面", pip.isActive ? .ok : (pip.isPossible ? .info : .error),
                     pip.isActive ? "開著" : (pip.isPossible ? "可開啟，目前關著" : "無法開啟"))
                 row("螢幕廣播", m.broadcasting ? .ok : .error,
-                    m.broadcasting ? "已連線" : "未連線（\(m.linkStatus)）")
+                    m.broadcasting ? "已連線" : "未連線（最後收到訊號：\(m.secondsSinceHeartbeat)）")
+                row("主程式連接埠", m.linkStatus.contains("失敗") ? .error : .info, m.linkStatus)
+                row("背景保持執行", m.keepAliveOn ? .ok : .info,
+                    m.keepAliveOn ? "開著（播放聽不到的靜音）" : "關著（子母畫面和廣播都沒開時不需要）")
+                row("在背景被暫停", m.suspendCount == 0 ? .ok : .warn,
+                    m.suspendCount == 0 ? "沒有" : "\(m.suspendCount) 次")
                 row("擴充收到畫面", m.extFrames > 0 ? .ok : .warn,
                     m.extFrames > 0 ? "\(m.extFrames) 張" : "還沒有")
                 if m.extMem > 0 {
@@ -120,7 +125,7 @@ struct DiagnosticsView: View {
     }
 
     private var summary: String {
-        "PiP翻譯 \(m.versionText)｜iOS \(UIDevice.current.systemVersion)｜子母畫面 \(pip.isActive ? "開" : "關")｜廣播 \(m.broadcasting ? "已連線" : "未連線")｜引擎 \(m.engine.title)"
+        "PiP翻譯 \(m.versionText)｜iOS \(UIDevice.current.systemVersion)｜子母畫面 \(pip.isActive ? "開" : "關")｜廣播 \(m.broadcasting ? "已連線" : "未連線，最後訊號 \(m.secondsSinceHeartbeat)")｜背景執行 \(m.keepAliveOn ? "開" : "關")｜被暫停 \(m.suspendCount) 次｜引擎 \(m.engine.title)"
     }
 
     private func row(_ title: String, _ k: Diag.Kind, _ value: String) -> some View {

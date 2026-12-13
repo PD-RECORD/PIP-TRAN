@@ -58,7 +58,7 @@ private struct Inner: View {
                         .font(.headline)
                         .foregroundStyle(m.broadcasting ? .green : .secondary)
                     if m.otherRecording {
-                        Text("⚠️ 現在開著的是 iPhone 的「螢幕錄影」（會存到照片），不是 PiP翻譯 的廣播，所以翻不了。請點螢幕最上面的紅點 → 停止，再按下面的紅色按鈕。")
+                        Text("⚠️ iPhone 正在錄影，但一直收不到 PiP翻譯 的訊號。如果開的是控制中心的「螢幕錄影」（會存到照片），請點螢幕最上面的紅點 → 停止，再按下面的紅色按鈕。")
                             .font(.callout).foregroundStyle(.red)
                     }
                     if !BroadcastButton.hasExtension {
@@ -83,7 +83,7 @@ private struct Inner: View {
                     ② 按清單下方的「開始直播」（或「開始廣播」），等倒數 3 秒
                     ③ 點清單外面關掉它，這裡會變成綠色「廣播中，已連線」
                     """).font(.callout)
-                    LabeledContent("主程式", value: m.linkStatus)
+                    LabeledContent("連接埠", value: m.linkStatus)
                         .font(.caption)
                 } header: { Text("1. 螢幕廣播（擷取畫面）") } footer: {
                     Text("不要用控制中心的「螢幕錄影」按鈕，那個會錄到照片，翻譯拿不到畫面。iPhone 同一時間只能有一個錄影或廣播，所以普通錄影開著時，PiP翻譯 的廣播也開不起來。連不上的話約 20 秒後系統會跳出原因。")

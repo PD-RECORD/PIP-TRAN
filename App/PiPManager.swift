@@ -17,6 +17,7 @@ final class PiPManager: NSObject, ObservableObject {
     var onPlay: (() -> Void)?          // 按 ▶
     var onPause: (() -> Void)?         // 按 ⏸（自動模式）
     var onSkip: ((Int) -> Void)?       // ⏪ = -1, ⏩ = +1
+    var onWillStart: (() -> Void)?     // 子母畫面即將開啟
     /// 目前顯示「暫停」狀態（▶ 圖示）
     var showsPaused = true
 
@@ -278,11 +279,16 @@ final class PiPManager: NSObject, ObservableObject {
 }
 
 extension PiPManager: AVPictureInPictureControllerDelegate {
+    func pictureInPictureControllerWillStartPictureInPicture(_ c: AVPictureInPictureController) {
+        // 先當作已開啟，讓 App 馬上開始保持背景執行
+        DispatchQueue.main.async { self.isActive = true; self.onWillStart?() }
+    }
     func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
         DispatchQueue.main.async { self.isActive = true }
         Diag.log("子母畫面已開啟", .ok)
     }
     func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        DispatchQueue.main.async { self.isActive = false }
         Diag.log("子母畫面開不起來：\(error.localizedDescription)", .error)
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
