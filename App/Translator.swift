@@ -4,18 +4,20 @@ import Translation
 /// 翻譯引擎：
 /// - apple：iOS 內建 Translation（下載語言包後可離線）
 /// - google：線上 Google 翻譯（免金鑰的公開端點，非官方）
-/// - auto：先用 Apple，失敗（例如 App 在背景時）就改用 Google
-/// - googleAPI / deepl：用自己的 API 金鑰連線上服務；沒填金鑰或失敗時改用 Apple 離線
+/// - auto：先用 Google（快、口語比較通順），沒網路或失敗就改用 Apple 離線
+/// - googleAPI / deepl / claude：用自己的 API 金鑰連線上服務；沒填金鑰或失敗時改用 Apple 離線
+///   （要再加別家 AI，只要加一個 case、keyAccount 和一個 static 翻譯函式）
 enum Engine: String, CaseIterable, Identifiable {
-    case auto, apple, google, googleAPI, deepl
+    case auto, apple, google, googleAPI, deepl, claude
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .auto: return "自動（Apple→Google）"
+        case .auto: return "自動（Google→Apple 離線）"
         case .apple: return "Apple 離線"
         case .google: return "Google 線上（免金鑰）"
         case .googleAPI: return "Google Cloud（API 金鑰）"
         case .deepl: return "DeepL（API 金鑰）"
+        case .claude: return "Claude AI（API 金鑰）"
         }
     }
     /// 需要 API 金鑰的引擎，金鑰在鑰匙圈裡的名稱
@@ -23,8 +25,20 @@ enum Engine: String, CaseIterable, Identifiable {
         switch self {
         case .googleAPI: return "googleCloud"
         case .deepl: return "deepl"
+        case .claude: return "anthropic"
         default: return nil
         }
+    }
+}
+
+/// Claude 要用哪個模型（設定裡可選）
+enum ClaudeModel: String, CaseIterable, Identifiable {
+    case haiku = "claude-haiku-5-5"
+    case sonnet = "claude-sonnet-5-5"
+    var id: String { rawValue }
+    var title: String { self == .haiku ? "Haiku 5.5（最快、最便宜）" : "Sonnet 5.5（更自然、較慢較貴）" }
+    static var current: ClaudeModel {
+        ClaudeModel(rawValue: UserDefaults.standard.string(forKey: "claudeModel") ?? "") ?? .haiku
     }
 }
 
@@ -99,13 +113,29 @@ final class Translator: ObservableObject {
                     lastError = "\(engine.title) 還沒填金鑰，先用 Apple 離線翻譯"
                 } else {
                     do {
-                        result = engine == .deepl
-                            ? try await Self.deepl(todo, lang: lang, key: k)
-                            : try await Self.googleCloud(todo, lang: lang, key: k)
-                        lastEngineUsed = engine == .deepl ? "DeepL" : "Google Cloud"
+                        switch engine {
+                        case .deepl:
+                            result = try await Self.deepl(todo, lang: lang, key: k)
+                            lastEngineUsed = "DeepL"
+                        case .claude:
+                            result = try await Self.claude(todo, lang: lang, key: k, model: ClaudeModel.current.rawValue)
+                            lastEngineUsed = "Claude（\(ClaudeModel.current.title)）"
+                        default:
+                            result = try await Self.googleCloud(todo, lang: lang, key: k)
+                            lastEngineUsed = "Google Cloud"
+                        }
                     } catch {
                         lastError = "\(engine.title) 失敗：\(error.localizedDescription)，改用 Apple 離線"
                     }
+                }
+            }
+            // 自動：Google 優先（每段同時送出，速度約等於翻一段）
+            if result == nil && (engine == .auto || engine == .google) {
+                do {
+                    result = try await Self.googleAll(todo)
+                    lastEngineUsed = "Google"
+                } catch {
+                    lastError = "Google 翻譯失敗：\(error.localizedDescription)"
                 }
             }
             if result == nil && engine != .google {
@@ -116,18 +146,8 @@ final class Translator: ObservableObject {
                     lastError = "Apple 翻譯失敗：\(error.localizedDescription)"
                 }
             }
-            if result == nil && (engine == .auto || engine == .google) {
-                do {
-                    var out: [String] = []
-                    for t in todo { out.append(try await Self.google(t)) }
-                    result = out
-                    lastEngineUsed = "Google"
-                } catch {
-                    lastError = "Google 翻譯失敗：\(error.localizedDescription)"
-                }
-            }
             if let result {
-                if engine.keyAccount == nil || lastEngineUsed != "Apple" { lastError = "" }
+                if lastEngineUsed != "Apple" || engine == .apple { lastError = "" }
                 for (s, r) in zip(todo, result) { cache[key(s, lang, engine)] = r }
                 if cache.count > 500 { cache.removeAll() }
             }
@@ -190,10 +210,78 @@ final class Translator: ObservableObject {
         return try await withCheckedThrowingContinuation { cont in
             let reply = Reply(cont)
             c.yield(.translate(texts, reply))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                 reply.finish(.failure(NSError(domain: "Translator", code: 3,
                     userInfo: [NSLocalizedDescriptionKey: "逾時（可能在背景或尚未下載語言）"])))
             }
+        }
+    }
+
+    /// Claude（API 金鑰）：整個畫面的段落一次送出，要求照順序回一個 JSON 字串陣列
+    static func claude(_ texts: [String], lang: String, key: String, model: String) async throws -> [String] {
+        let src = lang == "ja" ? "Japanese" : "English"
+        let system = """
+        You translate text captured from a phone screen (forum posts, comments, chat, social media, \
+        game dialogue) from \(src) into Traditional Chinese as written in Taiwan. Write the way a \
+        Taiwanese reader would naturally phrase it online: fluent, casual where the original is casual, \
+        with slang and memes rendered by meaning rather than word for word. Use Taiwan vocabulary \
+        (for example 軟體, 網路, 影片, 訊息), not Mainland terms. Keep usernames, product names, \
+        numbers, URLs and emoji unchanged. The text came from OCR, so if a word looks misread, \
+        translate what was most likely meant.
+        The input is a JSON array of text blocks. Reply with only a JSON array of strings: the same \
+        number of items in the same order, one translation per block, with no notes or extra text.
+        """
+        let payload = String(data: try JSONSerialization.data(withJSONObject: texts), encoding: .utf8) ?? "[]"
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/v1/messages")!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "content-type")
+        req.setValue(key, forHTTPHeaderField: "x-api-key")
+        req.setValue("2026-10-21", forHTTPHeaderField: "anthropic-version")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": model,
+            "max_tokens": 8000,
+            "output_config": ["effort": "low"],
+            "system": system,
+            "messages": [["role": "user", "content": payload]],
+        ] as [String: Any])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard code == 200 else {
+            let msg: String
+            switch code {
+            case 401: msg = "金鑰無效"
+            case 402, 403: msg = (((root?["error"] as? [String: Any])?["message"] as? String) ?? "帳戶沒有額度或沒有權限")
+            case 429: msg = "請求太頻繁，稍後再試"
+            case 529: msg = "Claude 目前忙碌中"
+            default: msg = ((root?["error"] as? [String: Any])?["message"] as? String) ?? "HTTP \(code)"
+            }
+            throw NSError(domain: "Translator", code: 6, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        let text = ((root?["content"] as? [[String: Any]]) ?? [])
+            .filter { ($0["type"] as? String) == "text" }
+            .compactMap { $0["text"] as? String }
+            .joined()
+        // 從回覆裡取出 JSON 陣列（容許前後多了空白或 ``` 標記）
+        guard let a = text.firstIndex(of: "["), let b = text.lastIndex(of: "]"), a < b,
+              let arr = try? JSONSerialization.jsonObject(with: Data(text[a...b].utf8)) as? [Any] else {
+            throw NSError(domain: "Translator", code: 7, userInfo: [NSLocalizedDescriptionKey: "回應格式錯誤"])
+        }
+        let out = arr.map { ($0 as? String) ?? "" }
+        guard out.count == texts.count else {
+            throw NSError(domain: "Translator", code: 8, userInfo: [NSLocalizedDescriptionKey: "回傳段數不符"])
+        }
+        return out
+    }
+
+    /// 多段同時翻譯，保持原本順序
+    static func googleAll(_ texts: [String]) async throws -> [String] {
+        try await withThrowingTaskGroup(of: (Int, String).self) { g in
+            for (i, t) in texts.enumerated() { g.addTask { (i, try await google(t)) } }
+            var out = texts
+            for try await (i, r) in g { out[i] = r }
+            return out
         }
     }
 

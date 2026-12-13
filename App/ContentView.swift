@@ -15,6 +15,8 @@ private struct Inner: View {
     @ObservedObject var pip: PiPManager
     @State private var editingRegion = false
     @State private var downloadQueue: [String] = []
+    @AppStorage("introSeen") private var introSeen = false
+    @State private var showIntro = false
 
     var body: some View {
         NavigationStack {
@@ -94,6 +96,7 @@ private struct Inner: View {
                     if let acct = m.engine.keyAccount {
                         ApiKeyField(account: acct, engine: m.engine).id(acct)
                     }
+                    Button("翻譯方式說明（本機／線上、費用）") { showIntro = true }
                     Button("下載 Apple 離線語言包（英、日→繁中）") {
                         tr.lastError = ""
                         downloadQueue = ["en", "ja"]
@@ -145,6 +148,13 @@ private struct Inner: View {
                 TranslationHost(source: "en", translator: tr)
                 TranslationHost(source: "ja", translator: tr)
             }
+            .onAppear { if !introSeen { showIntro = true } }
+            .sheet(isPresented: $showIntro) {
+                IntroView(m: m) {
+                    introSeen = true
+                    showIntro = false
+                }
+            }
             .fullScreenCover(isPresented: $editingRegion) {
                 NavigationStack {
                     RegionSelector(image: m.snapshot, region: $m.customRegion)
@@ -186,15 +196,16 @@ struct BroadcastButton: UIViewRepresentable {
 }
 
 /// 線上翻譯服務的 API 金鑰（存在 iPhone 鑰匙圈）
-private struct ApiKeyField: View {
+struct ApiKeyField: View {
     let account: String
     let engine: Engine
     @State private var text = ""
     @State private var saved = ""
+    @AppStorage("claudeModel") private var claudeModel = ClaudeModel.haiku.rawValue
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            SecureField(engine == .deepl ? "貼上 DeepL API 金鑰" : "貼上 Google Cloud API 金鑰", text: $text)
+            SecureField(engine == .deepl ? "貼上 DeepL API 金鑰" : engine == .claude ? "貼上 Claude API 金鑰" : "貼上 Google Cloud API 金鑰", text: $text)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             HStack {
@@ -204,6 +215,16 @@ private struct ApiKeyField: View {
                 }
                 Spacer()
                 Text(saved).font(.caption).foregroundStyle(.secondary)
+            }
+            if engine == .claude {
+                Picker("Claude 模型", selection: $claudeModel) {
+                    ForEach(ClaudeModel.allCases) { Text($0.title).tag($0.rawValue) }
+                }
+            }
+            if engine == .googleAPI {
+                NavigationLink("怎麼申請 Google Cloud 金鑰？") { GoogleKeyGuideView() }
+            } else if engine == .claude {
+                NavigationLink("怎麼申請 Claude 金鑰？") { ClaudeKeyGuideView() }
             }
             Text("金鑰只存在這支 iPhone 的鑰匙圈。沒填或連線失敗時，會自動改用 Apple 離線翻譯。")
                 .font(.caption).foregroundStyle(.secondary)
