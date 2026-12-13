@@ -38,7 +38,11 @@ final class PiPManager: NSObject, ObservableObject {
         c.canStartPictureInPictureAutomaticallyFromInline = true   // 回主畫面時自動進入子母畫面
         c.requiresLinearPlayback = false   // 顯示 ⏪ ⏩ 按鈕，拿來切換範圍
         possibleObs = c.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] c, _ in
-            DispatchQueue.main.async { self?.isPossible = c.isPictureInPicturePossible }
+            let p = c.isPictureInPicturePossible
+            DispatchQueue.main.async {
+                if self?.isPossible != p { Diag.log(p ? "子母畫面可以開啟" : "子母畫面目前無法開啟", p ? .ok : .warn) }
+                self?.isPossible = p
+            }
         }
         controller = c
 
@@ -276,9 +280,14 @@ final class PiPManager: NSObject, ObservableObject {
 extension PiPManager: AVPictureInPictureControllerDelegate {
     func pictureInPictureControllerDidStartPictureInPicture(_ c: AVPictureInPictureController) {
         DispatchQueue.main.async { self.isActive = true }
+        Diag.log("子母畫面已開啟", .ok)
+    }
+    func pictureInPictureController(_ c: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        Diag.log("子母畫面開不起來：\(error.localizedDescription)", .error)
     }
     func pictureInPictureControllerDidStopPictureInPicture(_ c: AVPictureInPictureController) {
         DispatchQueue.main.async { self.isActive = false }
+        Diag.log("子母畫面已關閉")
     }
 }
 

@@ -45,13 +45,18 @@ struct OCRBlock: Codable, Equatable {
 }
 
 struct LinkMessage: Codable {
-    var type: String                  // hello / heartbeat / ocr / snapshot / config / requestSnapshot / capture / captured
+    var type: String                  // hello / heartbeat / ocr / snapshot / config / requestSnapshot / capture / captured / log / ocrStart
     var paragraphs: [String]? = nil
     var lang: String? = nil
     var image: Data? = nil            // JPEG（JSON 內會自動 base64）
     var config: ExtConfig? = nil
     var region: NormRect? = nil       // capture：要辨識的範圍；captured：實際辨識的範圍
     var blocks: [OCRBlock]? = nil     // captured：每塊文字與位置（用來把翻譯貼回原位）
+    var info: String? = nil           // log：擴充寫給診斷頁的一行記錄
+    var mem: Double? = nil            // hello / heartbeat / captured：擴充用掉的記憶體（MB）
+    var frames: Int? = nil            // hello / heartbeat：擴充至今收到幾張畫面
+    var ms: Int? = nil                // captured：辨識花了幾毫秒
+    var appOCR: Bool? = nil           // capture：true＝只回傳清楚的截圖，由主程式辨識
 }
 
 /// 子母畫面四周畫的紫紅色細框。廣播錄到整個螢幕時，靠這個顏色找出浮窗位置，

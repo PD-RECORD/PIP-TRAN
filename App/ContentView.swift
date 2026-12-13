@@ -33,6 +33,14 @@ private struct Inner: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        DiagnosticsView(m: m, pip: pip, tr: tr)
+                    } label: {
+                        Label("診斷記錄（翻不出來時看這裡）", systemImage: "stethoscope")
+                    }
+                }
+
+                Section {
                     Text("""
                     1. 下面「螢幕廣播」開始直播
                     2. 開啟子母畫面，回到任何 App
@@ -73,7 +81,7 @@ private struct Inner: View {
                     Button("現在截取翻譯") { m.captureNow() }
                         .disabled(!m.broadcasting)
                 } header: { Text("2. 截取方式與範圍") } footer: {
-                    Text("在子母畫面按 ⏪ ⏩ 也能切換範圍。「自動連續」適合看影片字幕。")
+                    Text("在子母畫面按左右鍵也能切換範圍。「自動連續」適合看影片字幕。")
                 }
 
                 Section {

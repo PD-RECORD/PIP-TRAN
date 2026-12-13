@@ -32,12 +32,17 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var broadcastStart: CFTimeInterval = 0
     private var lastLinkError = ""
     private var heartbeat: DispatchSourceTimer?
+    private var frameCount = 0
+    private var attempts = 0
+    /// 還沒連上前的記錄，連上後一次補送給主程式的診斷頁
+    private var pendingLogs: [String] = []
     private lazy var ci = CIContext(options: [.cacheIntermediates: false])
 
     // MARK: - Broadcast lifecycle
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         broadcastStart = CACurrentMediaTime()
+        log(String(format: "擴充已啟動（記憶體 %.0f MB）", currentMemoryMB()))
         Link.queue.async { self.connect() }
         let t = DispatchSource.makeTimerSource(queue: Link.queue)
         t.schedule(deadline: .now() + 1, repeating: 1)
@@ -50,7 +55,8 @@ class SampleHandler: RPBroadcastSampleHandler {
     private func tick() {
         let now = CACurrentMediaTime()
         if connected {
-            client?.send(LinkMessage(type: "heartbeat"))
+            lock.lock(); let n = frameCount; lock.unlock()
+            client?.send(LinkMessage(type: "heartbeat", mem: currentMemoryMB(), frames: n))
             return
         }
         // 卡在「準備中」超過 3 秒也當作失敗，重新連
@@ -69,14 +75,28 @@ class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func broadcastFinished() {
+        Link.queue.sync { if connected { client?.send(LinkMessage(type: "log", info: "廣播已結束")) } }
         heartbeat?.cancel()
         client?.cancel()
     }
 
     // MARK: - Link
 
+    /// 寫一行診斷記錄；還沒連上就先存著
+    private func log(_ s: String) {
+        Link.queue.async {
+            if self.connected, let c = self.client {
+                c.send(LinkMessage(type: "log", info: s))
+            } else {
+                self.pendingLogs.append(s)
+                if self.pendingLogs.count > 20 { self.pendingLogs.removeFirst() }
+            }
+        }
+    }
+
     private func connect() {
         connectStarted = CACurrentMediaTime()
+        attempts += 1
         let c = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Link.port)!, using: .tcp)
         let lc = LinkConnection(c)
         lc.onMessage = { [weak self] m in self?.handle(m) }
@@ -87,12 +107,20 @@ class SampleHandler: RPBroadcastSampleHandler {
                 self.connected = true
                 self.everConnected = true
                 self.lastLinkError = ""
-                lc?.send(LinkMessage(type: "hello"))
+                self.lock.lock(); let n = self.frameCount; self.lock.unlock()
+                lc?.send(LinkMessage(type: "hello", mem: currentMemoryMB(), frames: n))
+                let secs = Int(CACurrentMediaTime() - self.broadcastStart)
+                lc?.send(LinkMessage(type: "log", info: "擴充連上主程式（啟動後 \(secs) 秒、第 \(self.attempts) 次嘗試）"))
+                for l in self.pendingLogs { lc?.send(LinkMessage(type: "log", info: l)) }
+                self.pendingLogs.removeAll()
                 // 重新連上時補送最新結果
                 if !self.lastParagraphs.isEmpty {
                     lc?.send(LinkMessage(type: "ocr", paragraphs: self.lastParagraphs, lang: self.lastLang))
                 }
             case .failed(let e), .waiting(let e):
+                if self.lastLinkError != e.localizedDescription {
+                    self.pendingLogs.append("擴充連不到主程式：\(e.localizedDescription)")
+                }
                 self.lastLinkError = e.localizedDescription
                 fallthrough
             case .cancelled:
@@ -123,7 +151,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         case "resend":
             lastSentText = ""
         case "capture":
-            captureNow(m.region)
+            captureNow(m.region, appOCR: m.appOCR ?? false)
         default: break
         }
     }
@@ -133,10 +161,17 @@ class SampleHandler: RPBroadcastSampleHandler {
         if let d { client?.send(LinkMessage(type: "snapshot", image: d)) }
     }
 
-    /// 按鍵截取：拿最新一張畫面辨識指定範圍，回傳縮圖＋每塊文字的位置
-    private func captureNow(_ region: NormRect?) {
+    /// 按鍵截取：拿最新一張畫面辨識指定範圍，回傳縮圖＋每塊文字的位置。
+    /// appOCR＝true 時不在擴充裡辨識（擴充記憶體上限約 50MB），只回傳清楚的截圖給主程式辨識。
+    private func captureNow(_ region: NormRect?, appOCR: Bool) {
         lock.lock()
-        guard let l = latest, !busy else { lock.unlock(); return }
+        guard let l = latest else {
+            lock.unlock()
+            log("收到截取指令，但擴充還沒收到任何畫面（畫面沒變化時系統不會送畫面，動一下螢幕再試）")
+            client?.send(LinkMessage(type: "captured"))
+            return
+        }
+        guard !busy else { lock.unlock(); log("收到截取指令，但上一張還在辨識，這次略過"); return }
         let pb = l.0, o = l.1
         busy = true
         let cfg = config
@@ -145,11 +180,31 @@ class SampleHandler: RPBroadcastSampleHandler {
         work.async { [weak self] in
             guard let self else { return }
             autoreleasepool {
-                let blocks = self.ocrBlocks(pb, o, region: r, langHint: cfg.langHint)
-                let jpg = self.jpeg(pb, o, width: 720)
-                let lang = Self.detectLang(blocks.map(\.text).joined(separator: "\n"))
-                self.lock.lock(); if let jpg { self.lastCapture = jpg }; self.lock.unlock()
-                self.client?.send(LinkMessage(type: "captured", lang: lang, image: jpg, region: r, blocks: blocks))
+                let t0 = CACurrentMediaTime()
+                if appOCR {
+                    let w = min(1170, CGFloat(CVPixelBufferGetWidth(pb)))
+                    let jpg = self.jpeg(pb, o, width: w, quality: 0.8)
+                    self.lock.lock(); if let jpg { self.lastCapture = jpg }; self.lock.unlock()
+                    self.client?.send(LinkMessage(type: "captured", image: jpg, region: r,
+                                                  mem: currentMemoryMB(), appOCR: true))
+                } else {
+                    // 先通知主程式「開始辨識」：如果擴充在辨識時被系統關掉，主程式才知道原因
+                    self.client?.send(LinkMessage(type: "ocrStart", mem: currentMemoryMB()))
+                    var blocks: [OCRBlock] = []
+                    do {
+                        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
+                        blocks = try TextOCR.blocks(handler: handler, image: CIImage(cvPixelBuffer: pb).oriented(o),
+                                                    ci: self.ci, region: r, langHint: cfg.langHint)
+                    } catch {
+                        self.log("辨識失敗：\(error.localizedDescription)")
+                    }
+                    let ms = Int((CACurrentMediaTime() - t0) * 1000)
+                    let jpg = self.jpeg(pb, o, width: 720, quality: 0.7)
+                    let lang = TextOCR.detectLang(blocks.map(\.text).joined(separator: "\n"))
+                    self.lock.lock(); if let jpg { self.lastCapture = jpg }; self.lock.unlock()
+                    self.client?.send(LinkMessage(type: "captured", lang: lang, image: jpg, region: r, blocks: blocks,
+                                                  mem: currentMemoryMB(), ms: ms))
+                }
             }
             self.lock.lock(); self.busy = false; self.lock.unlock()
         }
@@ -170,10 +225,15 @@ class SampleHandler: RPBroadcastSampleHandler {
         let now = CACurrentMediaTime()
         lock.lock()
         latest = (pb, orientation)          // 只記住最新一張，不做任何處理
+        frameCount += 1
+        let first = frameCount == 1
         let cfg = config
         // 只有「自動連續翻譯」模式才會定時辨識
         let needOCR = !cfg.appForeground && !cfg.manual && !cfg.paused
             && now - lastOCR >= max(cfg.interval, 0.3)
+        if first {
+            log("擴充收到第一張畫面（\(CVPixelBufferGetWidth(pb))×\(CVPixelBufferGetHeight(pb))）")
+        }
         if busy || !needOCR { lock.unlock(); return }
         busy = true
         lastOCR = now
@@ -186,153 +246,30 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
-    private func jpeg(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, width: CGFloat) -> Data? {
+    private func jpeg(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, width: CGFloat, quality: CGFloat) -> Data? {
         var img = CIImage(cvPixelBuffer: pb).oriented(o)
         let scale = width / max(img.extent.width, 1)
         img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         return ci.jpegRepresentation(of: img, colorSpace: cs,
-                                     options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.7])
+                                     options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): quality])
     }
 
     /// 自動連續模式：只回傳段落文字
     private func recognizeAuto(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, _ cfg: ExtConfig) {
-        let blocks = ocrBlocks(pb, o, region: cfg.region.clamped, langHint: cfg.langHint)
+        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
+        let blocks = (try? TextOCR.blocks(handler: handler, image: CIImage(cvPixelBuffer: pb).oriented(o),
+                                          ci: ci, region: cfg.region.clamped, langHint: cfg.langHint)) ?? []
         let paragraphs = blocks.map(\.text)
         let joined = paragraphs.joined(separator: "\n")
         guard joined != lastSentText else { return }
         lastSentText = joined
         lastParagraphs = paragraphs
-        lastLang = Self.detectLang(joined)
+        lastLang = TextOCR.detectLang(joined)
         if connected {
             client?.send(LinkMessage(type: "ocr", paragraphs: paragraphs, lang: lastLang))
         } else {
             lastSentText = ""   // 沒送出，下次再送
         }
-    }
-
-    // MARK: - OCR
-
-    /// 辨識範圍內的文字，排除子母畫面自己（紫紅框內），合併成段落，位置換成整個螢幕座標（左上為原點）
-    private func ocrBlocks(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation,
-                           region r: NormRect, langHint: String) -> [OCRBlock] {
-        let req = VNRecognizeTextRequest()
-        req.recognitionLevel = .accurate
-        req.usesLanguageCorrection = true
-        switch langHint {
-        case "en": req.recognitionLanguages = ["en-US"]
-        default:   req.recognitionLanguages = ["ja-JP", "en-US"]
-        }
-        // Vision 座標原點在左下
-        req.regionOfInterest = CGRect(x: r.x, y: 1 - r.y - r.h, width: r.w, height: r.h)
-
-        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
-        do { try handler.perform([req]) } catch { return [] }
-
-        let own = findOwnWindow(pb, o)
-        let lines: [(String, CGRect)] = (req.results ?? []).compactMap { obs in
-            guard let c = obs.topCandidates(1).first, c.confidence > 0.3 else { return nil }
-            // boundingBox 是相對於 regionOfInterest、左下原點 → 換成整個畫面、左上原點
-            let b = obs.boundingBox
-            let x = r.x + Double(b.minX) * r.w
-            let w = Double(b.width) * r.w
-            let h = Double(b.height) * r.h
-            let y = r.y + (1 - Double(b.maxY)) * r.h
-            let box = CGRect(x: x, y: y, width: w, height: h)
-            if let own, own.contains(CGPoint(x: box.midX, y: box.midY)) { return nil }
-            return (c.string, box)
-        }
-        return Self.group(lines)
-    }
-
-    /// 在縮小的畫面裡找紫紅色細框（子母畫面），回傳它的範圍（0~1、左上原點）
-    private func findOwnWindow(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation) -> CGRect? {
-        var img = CIImage(cvPixelBuffer: pb).oriented(o)
-        let w = 160.0
-        let s = w / max(img.extent.width, 1)
-        img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
-        let e = img.extent.integral
-        let W = Int(e.width), H = Int(e.height)
-        guard W > 0, H > 0, W * H < 1_000_000 else { return nil }
-        var buf = [UInt8](repeating: 0, count: W * H * 4)
-        ci.render(img, toBitmap: &buf, rowBytes: W * 4, bounds: e, format: .RGBA8,
-                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-        var minX = W, minY = H, maxX = -1, maxY = -1, n = 0
-        for y in 0..<H {
-            for x in 0..<W {
-                let i = (y * W + x) * 4
-                let rr = buf[i], g = buf[i + 1], b = buf[i + 2]
-                if rr > 180 && b > 180 && g < 90 {
-                    n += 1
-                    minX = min(minX, x); maxX = max(maxX, x)
-                    minY = min(minY, y); maxY = max(maxY, y)
-                }
-            }
-        }
-        guard n >= 12, maxX > minX, maxY > minY else { return nil }
-        // CIImage 的點陣圖第一列是畫面最上方
-        let pad = 2.0
-        return CGRect(x: (Double(minX) - pad) / Double(W), y: (Double(minY) - pad) / Double(H),
-                      width: (Double(maxX - minX) + pad * 2) / Double(W),
-                      height: (Double(maxY - minY) + pad * 2) / Double(H))
-    }
-
-    // MARK: - Text helpers
-
-    /// 把上下相鄰、左右有重疊的行合併成一塊（段落），位置取聯集
-    static func group(_ lines: [(String, CGRect)]) -> [OCRBlock] {
-        let sorted = lines.sorted { $0.1.minY < $1.1.minY }
-        var blocks: [(lines: [String], box: CGRect, last: CGRect)] = []
-        for (text, box) in sorted {
-            if let i = blocks.lastIndex(where: { b in
-                let gap = box.minY - b.last.maxY
-                let h = max(b.last.height, box.height)
-                let overlap = box.minX < b.last.maxX && box.maxX > b.last.minX
-                return overlap && gap < h * 0.9 && gap > -h * 0.5
-            }) {
-                blocks[i].lines.append(text)
-                blocks[i].box = blocks[i].box.union(box)
-                blocks[i].last = box
-            } else {
-                blocks.append((lines: [text], box: box, last: box))
-            }
-        }
-        return blocks.compactMap { b in
-            let t = joinLines(b.lines)
-            guard !t.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
-            return OCRBlock(text: t, box: NormRect(x: Double(b.box.minX), y: Double(b.box.minY),
-                                                   w: Double(b.box.width), h: Double(b.box.height)))
-        }
-    }
-
-    static func joinLines(_ ls: [String]) -> String {
-        var out = ""
-        for l in ls {
-            let t = l.trimmingCharacters(in: .whitespaces)
-            if out.isEmpty { out = t; continue }
-            if out.hasSuffix("-") { out.removeLast(); out += t }
-            else if isCJK(out.last) || isCJK(t.first) { out += t }
-            else { out += " " + t }
-        }
-        return out
-    }
-
-    static func isCJK(_ c: Character?) -> Bool {
-        guard let s = c?.unicodeScalars.first?.value else { return false }
-        return (0x3000...0x30FF).contains(s) || (0x3400...0x9FFF).contains(s) || (0xFF00...0xFFEF).contains(s)
-    }
-
-    static func detectLang(_ s: String) -> String {
-        var kana = 0, han = 0, latin = 0
-        for u in s.unicodeScalars {
-            switch u.value {
-            case 0x3040...0x30FF: kana += 1
-            case 0x3400...0x9FFF: han += 1
-            case 0x41...0x5A, 0x61...0x7A: latin += 1
-            default: break
-            }
-        }
-        if kana > 0 || han > latin { return "ja" }
-        return "en"
     }
 }

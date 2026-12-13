@@ -66,6 +66,8 @@ final class Translator: ObservableObject {
     private var cache: [String: String] = [:]
     @Published var lastEngineUsed = ""
     @Published var lastError = ""
+    /// 最近一次完全翻不出來的原因（空字串＝成功）
+    @Published var lastFailure = ""
     /// iOS 支援的繁體中文（啟動時查詢）
     @Published var target: Locale.Language?
     /// 各來源語言的離線包狀態，例如 ["en": "已下載"]
@@ -104,6 +106,7 @@ final class Translator: ObservableObject {
 
     func translate(_ texts: [String], lang: String, engine: Engine) async -> [String] {
         let todo = texts.filter { cache[key($0, lang, engine)] == nil }
+        if todo.isEmpty { lastFailure = "" }
         if !todo.isEmpty {
             var result: [String]?
             // 有金鑰的線上服務優先；沒金鑰或失敗就往下用 Apple 離線
@@ -146,6 +149,7 @@ final class Translator: ObservableObject {
                     lastError = "Apple 翻譯失敗：\(error.localizedDescription)"
                 }
             }
+            lastFailure = result == nil ? (lastError.isEmpty ? "所有翻譯方式都失敗" : lastError) : ""
             if let result {
                 if lastEngineUsed != "Apple" || engine == .apple { lastError = "" }
                 for (s, r) in zip(todo, result) { cache[key(s, lang, engine)] = r }

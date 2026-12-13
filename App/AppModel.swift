@@ -1,4 +1,5 @@
 import SwiftUI
+import Vision
 
 /// 預設翻譯範圍（在子母畫面用 ⏪ ⏩ 切換，不用回到 App）
 struct RegionPreset: Identifiable, Equatable {
@@ -39,7 +40,22 @@ final class AppModel: ObservableObject {
     @Published var now = Date()
     @Published var busy = false
     /// 主程式這端的連線狀態（例如「等待廣播連線」、「連接埠開啟失敗：…」）
-    @Published var linkStatus = "啟動中…"
+    @Published var linkStatus = "啟動中…" {
+        didSet { if linkStatus != oldValue { Diag.log("主程式連接埠：\(linkStatus)") } }
+    }
+
+    // 診斷頁用
+    @Published var extFrames = 0
+    @Published var extMem = 0.0
+    @Published var lastCaptureOK: Bool?
+    @Published var lastCaptureText = ""
+    @Published var lastTranslateOK: Bool?
+    @Published var lastTranslateText = ""
+    /// 擴充在辨識時被系統關掉過（多半是記憶體超過上限）→ 之後改由主程式辨識
+    @AppStorage("appOCR") var appOCR = false
+    private var ocrPending = false
+    private var wasBroadcasting = false
+    private var lastTick = Date()
     /// 暫時顯示在子母畫面的提示（例如還沒開始廣播）
     private var notice = ""
     /// 上一次按鍵截取並翻譯好的畫面
@@ -60,6 +76,7 @@ final class AppModel: ObservableObject {
     @Published var customRegion = NormRect.default
 
     private var seq = 0
+    private var captureSentAt = Date.distantPast
     private var started = false
 
     init() {
@@ -89,6 +106,13 @@ final class AppModel: ObservableObject {
         config.manual = manualMode
         config.region = preset.rect ?? customRegion
 
+        let dev = UIDevice.current
+        Diag.log("App 啟動：\(versionText)，iOS \(dev.systemVersion)")
+        if let id = BroadcastButton.extensionBundleID() {
+            Diag.log("找到廣播擴充：\(id)", .ok)
+        } else {
+            Diag.log("App 裡找不到廣播擴充，紅色按鈕選單裡可能不會出現 PiP翻譯（安裝時擴充被拿掉了？）", .error)
+        }
         server.onMessage = { [weak self] m in self?.handle(m) }
         server.onStatus = { [weak self] s in self?.linkStatus = s }
         server.onConnected = { [weak self] in self?.pushConfig(); self?.server.send(LinkMessage(type: "resend")) }
@@ -103,7 +127,38 @@ final class AppModel: ObservableObject {
         refreshPiP()
 
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.now = Date() }
+            Task { @MainActor in self?.tick() }
+        }
+    }
+
+    /// 每秒一次：更新時間、偵測廣播中斷、偵測 App 在背景被暫停
+    private func tick() {
+        let t = Date()
+        let gap = t.timeIntervalSince(lastTick)
+        if gap > 5 {
+            Diag.log("App 有 \(Int(gap)) 秒沒有執行（在背景被系統暫停）。子母畫面開著時應該不會這樣", .warn)
+        }
+        lastTick = t
+        now = t
+        let b = broadcasting
+        if b != wasBroadcasting {
+            wasBroadcasting = b
+            if b {
+                Diag.log("螢幕廣播已連線", .ok)
+            } else {
+                Diag.log("螢幕廣播中斷（超過 6 秒沒收到擴充的訊號）", .error)
+                if ocrPending {
+                    ocrPending = false
+                    busy = false
+                    if !appOCR {
+                        appOCR = true
+                        Diag.log("擴充在辨識文字時被系統關掉，很可能超過系統給擴充的 50MB 記憶體上限。之後改由主程式辨識，請重新開始直播", .error)
+                    }
+                    lastCaptureOK = false
+                    lastCaptureText = "辨識時廣播中斷"
+                }
+                refreshPiP()
+            }
         }
     }
 
@@ -111,6 +166,7 @@ final class AppModel: ObservableObject {
 
     /// ▶：手動模式＝全螢幕截取翻譯；自動模式＝繼續
     func playPressed() {
+        Diag.log("按了子母畫面中間 ▶")
         if manualMode {
             captureNow(.full)
             pip.setPausedIcon(true)       // 保持 ▶ 圖示，方便下一次再按
@@ -134,17 +190,29 @@ final class AppModel: ObservableObject {
     /// region 沒給就用目前選的範圍
     func captureNow(_ region: NormRect? = nil) {
         guard broadcasting else {
+            Diag.log("要截取，但螢幕廣播沒有連線，沒辦法截圖", .error)
+            lastCaptureOK = false
+            lastCaptureText = "廣播未連線"
             notice = "螢幕廣播沒有在跑，翻不了。回到 PiP翻譯 按紅色按鈕 → 選 PiP翻譯 → 開始直播。iPhone 的「螢幕錄影」開著時不能同時廣播，要先停掉。"
             refreshPiP()
             return
         }
         notice = ""
         busy = true
+        lastTranslateOK = nil
         refreshPiP()
-        server.send(LinkMessage(type: "capture", region: region ?? preset.rect ?? customRegion))
+        let r = region ?? preset.rect ?? customRegion
+        Diag.log("送出截取指令（\(region == NormRect.full ? "全螢幕" : preset.name)，\(appOCR ? "主程式辨識" : "擴充辨識")）")
+        captureSentAt = Date()
+        server.send(LinkMessage(type: "capture", region: r, appOCR: appOCR))
         // 沒回應時恢復標題，並告訴使用者
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self, self.busy else { return }
+        let sent = captureSentAt
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, self.busy, self.captureSentAt == sent else { return }
+            Diag.log("截取指令送出 12 秒都沒有回應", .error)
+            self.lastCaptureOK = false
+            self.lastCaptureText = "沒有回應"
+            self.ocrPending = false
             self.busy = false
             self.notice = "廣播沒有回應，請回到 PiP翻譯 確認「螢幕廣播」顯示已連線"
             self.refreshPiP()
@@ -154,6 +222,7 @@ final class AppModel: ObservableObject {
     /// 手動模式：⏩ 換到下一個範圍並翻譯，⏪ 用目前範圍再翻一次
     /// 自動模式：⏪ ⏩ 切換範圍
     func cyclePreset(_ d: Int) {
+        Diag.log(d > 0 ? "按了子母畫面右邊鍵（換範圍）" : "按了子母畫面左邊鍵（再翻一次）")
         if manualMode {
             if d > 0 {
                 // ▶ 已經是全螢幕，所以 ⏩ 只在其他範圍之間輪流
@@ -190,6 +259,7 @@ final class AppModel: ObservableObject {
     // MARK: - 設定
 
     func setForeground(_ fg: Bool) {
+        if fg != config.appForeground { Diag.log(fg ? "回到 PiP翻譯 畫面" : "PiP翻譯 進入背景") }
         config.appForeground = fg
         if fg { server.start() }
         pushConfig()
@@ -222,10 +292,11 @@ final class AppModel: ObservableObject {
         let mode: String
         if manualMode {
             if busy { return "辨識中…" }
+            if lastTranslateOK == false { return "翻譯失敗，顯示原文（詳見 App 的診斷記錄）" }
             return broadcasting ? "已連線　範圍：\(preset.name)" : "螢幕廣播未連線"
         }
         mode = config.paused ? "已暫停" : "自動"
-        return "範圍：\(preset.name)　\(mode)　⏪⏩ 換範圍"
+        return "範圍：\(preset.name)　\(mode)　左右鍵換範圍"
     }
 
     func refreshPiP() {
@@ -251,9 +322,23 @@ final class AppModel: ObservableObject {
         case "hello", "heartbeat":
             let wasDown = !broadcasting
             lastHeartbeat = Date()
+            if let f = m.frames { extFrames = f }
+            if let mm = m.mem {
+                if mm > 40 && extMem <= 40 { Diag.log(String(format: "擴充記憶體 %.0f MB，接近 50 MB 上限", mm), .warn) }
+                extMem = mm
+            }
+            if m.type == "hello" { Diag.log("擴充打招呼：已收到 \(m.frames ?? 0) 張畫面", .ok) }
             if wasDown && !notice.isEmpty { notice = ""; refreshPiP() }
+        case "log":
+            if let t = m.info { Diag.log("擴充：" + t) }
+        case "ocrStart":
+            lastHeartbeat = Date()
+            ocrPending = true
+            if let mm = m.mem { extMem = mm }
         case "captured":
             lastHeartbeat = Date()
+            ocrPending = false
+            if let mm = m.mem { extMem = mm }
             handleCaptured(m)
         case "snapshot":
             lastHeartbeat = Date()
@@ -273,8 +358,10 @@ final class AppModel: ObservableObject {
                 return
             }
             Task {
+                let t0 = Date()
                 let out = await translator.translate(paras, lang: lang, engine: engine)
                 guard mySeq == self.seq else { return }   // 已有更新的結果
+                self.noteTranslation(start: t0)
                 self.translated = out.joined(separator: "\n")
                 self.refreshPiP()
             }
@@ -288,14 +375,50 @@ final class AppModel: ObservableObject {
         let mySeq = seq
         guard let d = m.image, let img = UIImage(data: d) else {
             busy = false
-            notice = "截取失敗，請再按一次"
+            lastCaptureOK = false
+            lastCaptureText = "擴充沒有畫面"
+            Diag.log("截取失敗：擴充沒有可用的畫面", .error)
+            notice = "還沒拿到畫面：先在要翻譯的 App 裡捲動一下，再按一次"
             refreshPiP()
             return
         }
         snapshot = img
         let crop = m.region ?? .full
+        if m.appOCR == true {
+            // 擴充只送截圖，由主程式辨識
+            Diag.log(String(format: "收到截圖（%.0f KB），主程式辨識中…", Double(d.count) / 1024))
+            let hint = config.langHint
+            Task.detached(priority: .userInitiated) {
+                let t0 = Date()
+                var blocks: [OCRBlock] = []
+                var err: String?
+                if let cg = img.cgImage {
+                    let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+                    do {
+                        blocks = try TextOCR.blocks(handler: handler, image: CIImage(cgImage: cg), ci: CIContext(),
+                                                    region: crop, langHint: hint, cpuOnly: true)
+                    } catch { err = error.localizedDescription }
+                } else { err = "截圖格式無法讀取" }
+                let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                let lang = TextOCR.detectLang(blocks.map(\.text).joined(separator: "\n"))
+                await MainActor.run {
+                    if let err { Diag.log("主程式辨識失敗：\(err)", .error) }
+                    self.showCaptured(img: img, crop: crop, blocks: blocks, lang: lang, ms: ms, seq: mySeq)
+                }
+            }
+            return
+        }
+        showCaptured(img: img, crop: crop, blocks: m.blocks ?? [], lang: m.lang, ms: m.ms, seq: mySeq)
+    }
+
+    private func showCaptured(img: UIImage, crop: NormRect, blocks raw: [OCRBlock], lang ocrLang: String?, ms: Int?, seq mySeq: Int) {
+        guard mySeq == seq else { return }
         // 子母畫面已由擴充靠紫紅框排除；這裡只再擋掉明顯是我們自己顯示的字
-        let blocks = (m.blocks ?? []).filter { !isOwnOutput($0.text, strict: false) }
+        let blocks = raw.filter { !isOwnOutput($0.text, strict: false) }
+        let msText = ms.map { "，\($0) 毫秒" } ?? ""
+        Diag.log("辨識完成：找到 \(blocks.count) 段文字\(msText)", blocks.isEmpty ? .warn : .ok)
+        lastCaptureOK = true
+        lastCaptureText = "\(blocks.count) 段文字\(msText)"
         original = blocks.map(\.text).joined(separator: "\n")
         if blocks.isEmpty {
             busy = false
@@ -308,16 +431,34 @@ final class AppModel: ObservableObject {
         busy = true
         overlay = Overlay(image: img, crop: crop, blocks: blocks)   // 翻譯好之前先顯示原文
         refreshPiP()
-        let lang = config.langHint == "auto" ? (m.lang ?? "en") : config.langHint
+        let lang = config.langHint == "auto" ? (ocrLang ?? "en") : config.langHint
+        let t0 = Date()
         Task {
             let out = await translator.translate(blocks.map(\.text), lang: lang, engine: engine)
             guard mySeq == self.seq else { return }   // 已有更新的結果
+            self.noteTranslation(start: t0)
             self.busy = false
             self.translated = out.joined(separator: "\n")
             var done = blocks
             for i in done.indices where i < out.count { done[i].text = out[i] }
             self.overlay = Overlay(image: img, crop: crop, blocks: done)
             self.refreshPiP()
+        }
+    }
+
+    /// 記下這次翻譯用了哪個引擎、花多久、有沒有失敗
+    private func noteTranslation(start: Date) {
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        let fail = translator.lastFailure
+        if fail.isEmpty {
+            let warn = translator.lastError
+            Diag.log("翻譯完成：\(translator.lastEngineUsed)，\(ms) 毫秒" + (warn.isEmpty ? "" : "（\(warn)）"), .ok)
+            lastTranslateOK = true
+            lastTranslateText = "\(translator.lastEngineUsed)，\(ms) 毫秒"
+        } else {
+            Diag.log("翻譯失敗，顯示原文：\(fail)", .error)
+            lastTranslateOK = false
+            lastTranslateText = fail
         }
     }
 
