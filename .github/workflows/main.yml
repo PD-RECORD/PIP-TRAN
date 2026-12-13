@@ -37,6 +37,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             BASE_BUNDLE_ID="$BUNDLE_ID" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build | tee build.log | grep -E "error:|warning: .*deprecated|BUILD" || true
           test -d build/Build/Products/Release-iphoneos/PiPTranslator.app

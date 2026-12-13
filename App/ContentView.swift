@@ -40,7 +40,7 @@ private struct Inner: View {
                     """).font(.callout)
                 } header: { Text("怎麼用（不用回到本 App）") }
 
-                Section("1. 螢幕廣播（擷取畫面）") {
+                Section {
                     HStack {
                         BroadcastButton().frame(width: 44, height: 44)
                         VStack(alignment: .leading) {
@@ -50,6 +50,10 @@ private struct Inner: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                    LabeledContent("主程式", value: m.linkStatus)
+                        .font(.caption)
+                } header: { Text("1. 螢幕廣播（擷取畫面）") } footer: {
+                    Text("上方紅色錄影圖示出現但一直「尚未連線」：先停止錄影，回到這裡按左邊按鈕，確認選的是「PiP翻譯」而不是「照片」，再開始直播。連不上的話約 20 秒後系統會跳出原因。")
                 }
 
                 Section {
@@ -122,6 +126,10 @@ private struct Inner: View {
                 Section("最近辨識結果") {
                     Text(m.original.isEmpty ? "—" : m.original).font(.caption).textSelection(.enabled)
                     Text(m.translated.isEmpty ? "—" : m.translated).textSelection(.enabled)
+                }
+
+                Section {
+                    LabeledContent("版本", value: m.versionText)
                 }
             }
             .navigationTitle("PiP 翻譯")

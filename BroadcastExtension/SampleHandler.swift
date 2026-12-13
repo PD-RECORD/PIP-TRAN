@@ -26,22 +26,45 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     private var client: LinkConnection?
     private var connected = false
+    private var everConnected = false
+    private var connectStarted: CFTimeInterval = 0
+    private var broadcastStart: CFTimeInterval = 0
+    private var lastLinkError = ""
     private var heartbeat: DispatchSourceTimer?
     private lazy var ci = CIContext(options: [.cacheIntermediates: false])
 
     // MARK: - Broadcast lifecycle
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        connect()
+        broadcastStart = CACurrentMediaTime()
+        Link.queue.async { self.connect() }
         let t = DispatchSource.makeTimerSource(queue: Link.queue)
-        t.schedule(deadline: .now() + 1, repeating: 2)
-        t.setEventHandler { [weak self] in
-            guard let self else { return }
-            if self.connected { self.client?.send(LinkMessage(type: "heartbeat")) }
-            else if self.client == nil { self.connect() }
-        }
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
         heartbeat = t
+    }
+
+    /// 每秒檢查一次：已連線就送心跳；沒連上就重連；一直連不上就用系統提示告訴使用者原因
+    private func tick() {
+        let now = CACurrentMediaTime()
+        if connected {
+            client?.send(LinkMessage(type: "heartbeat"))
+            return
+        }
+        // 卡在「準備中」超過 3 秒也當作失敗，重新連
+        if let c = client, now - connectStarted > 3 {
+            client = nil
+            c.cancel()
+        }
+        if client == nil { connect() }
+        if !everConnected && now - broadcastStart > 20 {
+            heartbeat?.cancel()
+            let why = lastLinkError.isEmpty ? "沒有回應" : lastLinkError
+            finishBroadcastWithError(NSError(domain: "PiPTranslator", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "連不到 PiP翻譯主程式（\(why)）。請先打開 PiP翻譯，停在主畫面，再從 App 裡的紅色按鈕開始直播。"
+            ]))
+        }
     }
 
     override func broadcastFinished() {
@@ -52,9 +75,8 @@ class SampleHandler: RPBroadcastSampleHandler {
     // MARK: - Link
 
     private func connect() {
-        let params = NWParameters.tcp
-        params.requiredInterfaceType = .loopback
-        let c = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Link.port)!, using: params)
+        connectStarted = CACurrentMediaTime()
+        let c = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: Link.port)!, using: .tcp)
         let lc = LinkConnection(c)
         lc.onMessage = { [weak self] m in self?.handle(m) }
         lc.onState = { [weak self, weak lc] st in
@@ -62,12 +84,17 @@ class SampleHandler: RPBroadcastSampleHandler {
             switch st {
             case .ready:
                 self.connected = true
+                self.everConnected = true
+                self.lastLinkError = ""
                 lc?.send(LinkMessage(type: "hello"))
                 // 重新連上時補送最新結果
                 if !self.lastParagraphs.isEmpty {
                     lc?.send(LinkMessage(type: "ocr", paragraphs: self.lastParagraphs, lang: self.lastLang))
                 }
-            case .failed, .cancelled, .waiting:
+            case .failed(let e), .waiting(let e):
+                self.lastLinkError = e.localizedDescription
+                fallthrough
+            case .cancelled:
                 self.connected = false
                 if self.client === lc {
                     self.client = nil

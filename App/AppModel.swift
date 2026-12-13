@@ -31,6 +31,10 @@ final class AppModel: ObservableObject {
     @Published var translated = ""
     @Published var now = Date()
     @Published var busy = false
+    /// 主程式這端的連線狀態（例如「等待廣播連線」、「連接埠開啟失敗：…」）
+    @Published var linkStatus = "啟動中…"
+    /// 暫時顯示在子母畫面的提示（例如還沒開始廣播）
+    private var notice = ""
 
     @AppStorage("engine") var engineRaw = Engine.auto.rawValue
     @AppStorage("fontSize") var fontSize = 34.0
@@ -56,6 +60,14 @@ final class AppModel: ObservableObject {
         AppModel.shared = self
     }
 
+    /// 例如「1.1（第 15 版）」；版號由 GitHub Actions 的編譯次數自動帶入
+    var versionText: String {
+        let i = Bundle.main.infoDictionary
+        let v = i?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = i?["CFBundleVersion"] as? String ?? "?"
+        return "\(v)（第 \(b) 版）"
+    }
+
     var engine: Engine { Engine(rawValue: engineRaw) ?? .auto }
     var broadcasting: Bool { now.timeIntervalSince(lastHeartbeat) < 6 }
     var preset: RegionPreset { RegionPreset.all.first { $0.id == presetID } ?? RegionPreset.all[0] }
@@ -69,6 +81,7 @@ final class AppModel: ObservableObject {
         config.region = preset.rect ?? customRegion
 
         server.onMessage = { [weak self] m in self?.handle(m) }
+        server.onStatus = { [weak self] s in self?.linkStatus = s }
         server.onConnected = { [weak self] in self?.pushConfig(); self?.server.send(LinkMessage(type: "resend")) }
         server.start()
 
@@ -110,13 +123,20 @@ final class AppModel: ObservableObject {
 
     /// 截取目前畫面並翻譯（子母畫面 ▶、捷徑、App 內按鈕都走這裡）
     func captureNow() {
+        guard broadcasting else {
+            notice = "還沒連上螢幕廣播：請回到 PiP翻譯，按「1. 螢幕廣播」的紅色按鈕 → 選 PiP翻譯 → 開始直播"
+            refreshPiP()
+            return
+        }
+        notice = ""
         busy = true
         refreshPiP()
         server.send(LinkMessage(type: "capture"))
-        // 沒回應時恢復標題
+        // 沒回應時恢復標題，並告訴使用者
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.busy else { return }
             self.busy = false
+            self.notice = "廣播沒有回應，請回到 PiP翻譯 確認「螢幕廣播」顯示已連線"
             self.refreshPiP()
         }
     }
@@ -184,7 +204,8 @@ final class AppModel: ObservableObject {
 
     func refreshPiP() {
         let placeholder = manualMode ? "按子母畫面的 ▶ 截取目前畫面並翻譯" : ""
-        pip.show(translated: translated.isEmpty ? placeholder : translated, original: original,
+        let text = !notice.isEmpty ? notice : (translated.isEmpty ? placeholder : translated)
+        pip.show(translated: text, original: notice.isEmpty ? original : "",
                  style: .init(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header))
     }
 
@@ -193,13 +214,16 @@ final class AppModel: ObservableObject {
     private func handle(_ m: LinkMessage) {
         switch m.type {
         case "hello", "heartbeat":
+            let wasDown = !broadcasting
             lastHeartbeat = Date()
+            if wasDown && !notice.isEmpty { notice = ""; refreshPiP() }
         case "snapshot":
             lastHeartbeat = Date()
             if let d = m.image, let img = UIImage(data: d) { snapshot = img }
         case "ocr":
             lastHeartbeat = Date()
             busy = false
+            notice = ""
             let paras = (m.paragraphs ?? []).filter { !isOwnOutput($0) }
             let lang = config.langHint == "auto" ? (m.lang ?? "en") : config.langHint
             seq += 1
