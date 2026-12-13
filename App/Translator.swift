@@ -5,14 +5,25 @@ import Translation
 /// - apple：iOS 內建 Translation（下載語言包後可離線）
 /// - google：線上 Google 翻譯（免金鑰的公開端點，非官方）
 /// - auto：先用 Apple，失敗（例如 App 在背景時）就改用 Google
+/// - googleAPI / deepl：用自己的 API 金鑰連線上服務；沒填金鑰或失敗時改用 Apple 離線
 enum Engine: String, CaseIterable, Identifiable {
-    case auto, apple, google
+    case auto, apple, google, googleAPI, deepl
     var id: String { rawValue }
     var title: String {
         switch self {
         case .auto: return "自動（Apple→Google）"
         case .apple: return "Apple 離線"
-        case .google: return "Google 線上"
+        case .google: return "Google 線上（免金鑰）"
+        case .googleAPI: return "Google Cloud（API 金鑰）"
+        case .deepl: return "DeepL（API 金鑰）"
+        }
+    }
+    /// 需要 API 金鑰的引擎，金鑰在鑰匙圈裡的名稱
+    var keyAccount: String? {
+        switch self {
+        case .googleAPI: return "googleCloud"
+        case .deepl: return "deepl"
+        default: return nil
         }
     }
 }
@@ -78,10 +89,26 @@ final class Translator: ObservableObject {
     }
 
     func translate(_ texts: [String], lang: String, engine: Engine) async -> [String] {
-        let todo = texts.filter { cache[key($0, lang)] == nil }
+        let todo = texts.filter { cache[key($0, lang, engine)] == nil }
         if !todo.isEmpty {
             var result: [String]?
-            if engine != .google {
+            // 有金鑰的線上服務優先；沒金鑰或失敗就往下用 Apple 離線
+            if let acct = engine.keyAccount {
+                let k = Keychain.get(acct)
+                if k.isEmpty {
+                    lastError = "\(engine.title) 還沒填金鑰，先用 Apple 離線翻譯"
+                } else {
+                    do {
+                        result = engine == .deepl
+                            ? try await Self.deepl(todo, lang: lang, key: k)
+                            : try await Self.googleCloud(todo, lang: lang, key: k)
+                        lastEngineUsed = engine == .deepl ? "DeepL" : "Google Cloud"
+                    } catch {
+                        lastError = "\(engine.title) 失敗：\(error.localizedDescription)，改用 Apple 離線"
+                    }
+                }
+            }
+            if result == nil && engine != .google {
                 do {
                     result = try await apple(todo, lang: lang)
                     lastEngineUsed = "Apple"
@@ -89,7 +116,7 @@ final class Translator: ObservableObject {
                     lastError = "Apple 翻譯失敗：\(error.localizedDescription)"
                 }
             }
-            if result == nil && engine != .apple {
+            if result == nil && (engine == .auto || engine == .google) {
                 do {
                     var out: [String] = []
                     for t in todo { out.append(try await Self.google(t)) }
@@ -100,15 +127,61 @@ final class Translator: ObservableObject {
                 }
             }
             if let result {
-                lastError = ""
-                for (s, r) in zip(todo, result) { cache[key(s, lang)] = r }
+                if engine.keyAccount == nil || lastEngineUsed != "Apple" { lastError = "" }
+                for (s, r) in zip(todo, result) { cache[key(s, lang, engine)] = r }
                 if cache.count > 500 { cache.removeAll() }
             }
         }
-        return texts.map { cache[key($0, lang)] ?? $0 }
+        return texts.map { cache[key($0, lang, engine)] ?? $0 }
     }
 
-    private func key(_ s: String, _ l: String) -> String { l + "|" + s }
+    private func key(_ s: String, _ l: String, _ e: Engine) -> String { e.rawValue + "|" + l + "|" + s }
+
+    /// Google Cloud Translation（v2，API 金鑰）
+    static func googleCloud(_ texts: [String], lang: String, key: String) async throws -> [String] {
+        var c = URLComponents(string: "https://translation.googleapis.com/language/translate/v2")!
+        c.queryItems = [.init(name: "key", value: key)]
+        var req = URLRequest(url: c.url!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "q": texts, "source": lang, "target": "zh-TW", "format": "text"])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard (resp as? HTTPURLResponse)?.statusCode == 200,
+              let list = (root?["data"] as? [String: Any])?["translations"] as? [[String: Any]],
+              list.count == texts.count else {
+            let msg = ((root?["error"] as? [String: Any])?["message"] as? String) ?? "回應格式錯誤"
+            throw NSError(domain: "Translator", code: 4, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return list.map { ($0["translatedText"] as? String) ?? "" }
+    }
+
+    /// DeepL（API 金鑰；免費版金鑰結尾是 :fx，走 api-free 網址）
+    static func deepl(_ texts: [String], lang: String, key: String) async throws -> [String] {
+        let host = key.hasSuffix(":fx") ? "api-free.deepl.com" : "api.deepl.com"
+        var req = URLRequest(url: URL(string: "https://\(host)/v2/translate")!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 10
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("DeepL-Auth-Key \(key)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "text": texts, "source_lang": lang.uppercased(), "target_lang": "ZH-HANT"])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard code == 200, let list = root?["translations"] as? [[String: Any]], list.count == texts.count else {
+            let msg: String
+            switch code {
+            case 403: msg = "金鑰無效"
+            case 456: msg = "本月額度用完"
+            default: msg = (root?["message"] as? String) ?? "HTTP \(code)"
+            }
+            throw NSError(domain: "Translator", code: 5, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return list.map { ($0["text"] as? String) ?? "" }
+    }
 
     private func apple(_ texts: [String], lang: String) async throws -> [String] {
         guard let c = streams[lang] else {

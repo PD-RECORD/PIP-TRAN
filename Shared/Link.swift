@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Network
 
 /// 主程式與「螢幕廣播擴充」之間透過本機 127.0.0.1 TCP 溝通。
@@ -37,12 +38,27 @@ struct ExtConfig: Codable, Equatable {
     var paused: Bool = false          // 自動模式下暫停
 }
 
+/// 一塊辨識出來的文字與它在整個螢幕上的位置（左上角為原點，0~1）
+struct OCRBlock: Codable, Equatable {
+    var text: String
+    var box: NormRect
+}
+
 struct LinkMessage: Codable {
-    var type: String                  // hello / heartbeat / ocr / snapshot / config / requestSnapshot / capture
+    var type: String                  // hello / heartbeat / ocr / snapshot / config / requestSnapshot / capture / captured
     var paragraphs: [String]? = nil
     var lang: String? = nil
     var image: Data? = nil            // JPEG（JSON 內會自動 base64）
     var config: ExtConfig? = nil
+    var region: NormRect? = nil       // capture：要辨識的範圍；captured：實際辨識的範圍
+    var blocks: [OCRBlock]? = nil     // captured：每塊文字與位置（用來把翻譯貼回原位）
+}
+
+/// 子母畫面四周畫的紫紅色細框。廣播錄到整個螢幕時，靠這個顏色找出浮窗位置，
+/// 把浮窗裡自己的翻譯排除，不會被當成要翻的字。
+enum OwnFrameMarker {
+    static let width: CGFloat = 8
+    static let red: CGFloat = 1, green: CGFloat = 0, blue: CGFloat = 1
 }
 
 /// 以換行分隔 JSON 的雙向連線包裝

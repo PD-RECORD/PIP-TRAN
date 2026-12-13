@@ -35,8 +35,10 @@ private struct Inner: View {
                     1. 下面「螢幕廣播」開始直播
                     2. 開啟子母畫面，回到任何 App
                     3. 在子母畫面上點一下叫出按鈕：
-                       ▶ 截取目前畫面並翻譯
-                       ⏪ ⏩ 切換範圍（全螢幕／上半／下半／字幕區／中間／自訂）
+                       ▶ 全螢幕拍一張並翻譯
+                       ⏩ 換下一個範圍（上半／下半／字幕區／中間／自訂）並翻譯
+                       ⏪ 用目前範圍再翻一次
+                    翻譯會貼在浮窗縮圖裡原文的位置。平常不會一直辨識，只有按鍵時才處理。
                     """).font(.callout)
                 } header: { Text("怎麼用（不用回到本 App）") }
 
@@ -88,6 +90,9 @@ private struct Inner: View {
                     .onChange(of: m.config.langHint) { _, _ in m.configChanged() }
                     Picker("翻譯引擎", selection: $m.engineRaw) {
                         ForEach(Engine.allCases) { Text($0.title).tag($0.rawValue) }
+                    }
+                    if let acct = m.engine.keyAccount {
+                        ApiKeyField(account: acct, engine: m.engine).id(acct)
                     }
                     Button("下載 Apple 離線語言包（英、日→繁中）") {
                         tr.lastError = ""
@@ -177,5 +182,35 @@ struct BroadcastButton: UIViewRepresentable {
             }
         }
         return nil
+    }
+}
+
+/// 線上翻譯服務的 API 金鑰（存在 iPhone 鑰匙圈）
+private struct ApiKeyField: View {
+    let account: String
+    let engine: Engine
+    @State private var text = ""
+    @State private var saved = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SecureField(engine == .deepl ? "貼上 DeepL API 金鑰" : "貼上 Google Cloud API 金鑰", text: $text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            HStack {
+                Button("儲存金鑰") {
+                    Keychain.set(text, for: account)
+                    saved = text.isEmpty ? "已清除金鑰" : "已儲存"
+                }
+                Spacer()
+                Text(saved).font(.caption).foregroundStyle(.secondary)
+            }
+            Text("金鑰只存在這支 iPhone 的鑰匙圈。沒填或連線失敗時，會自動改用 Apple 離線翻譯。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .onAppear {
+            text = Keychain.get(account)
+            saved = text.isEmpty ? "尚未填寫" : "已儲存"
+        }
     }
 }

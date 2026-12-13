@@ -3,23 +3,24 @@ import Vision
 import CoreImage
 import Network
 
-/// 螢幕廣播擴充：擷取畫面 → 裁切使用者選的範圍 → Vision OCR（英/日）→ 傳給主程式。
-/// 注意：此擴充記憶體上限約 50MB，所以一次只處理一張畫面並節流。
+/// 螢幕廣播擴充：平常只記住最新一張畫面、什麼都不做（幾乎不耗電）；
+/// 按 ▶ / ⏪⏩ 時才拿那一張做 Vision OCR（英/日），連同縮圖與文字位置傳給主程式。
+/// 「自動連續翻譯」模式才會定時辨識。
+/// 注意：此擴充記憶體上限約 50MB，所以一次只處理一張畫面。
 class SampleHandler: RPBroadcastSampleHandler {
 
     private let work = DispatchQueue(label: "pipxlate.ocr", qos: .userInitiated)
     private let lock = NSLock()
     private var busy = false
     private var lastOCR: CFTimeInterval = 0
-    private var lastSnap: CFTimeInterval = 0
 
     private var config = ExtConfig()
     private var lastSentText = ""
     private var lastParagraphs: [String] = []
     private var lastLang = "en"
 
-    /// 最近幾張縮圖（時間, JPEG），用來挑「切回主程式之前」的畫面
-    private var snapshots: [(CFTimeInterval, Data)] = []
+    /// 上一次按鍵截取的畫面（JPEG），主程式用來讓使用者框自訂範圍
+    private var lastCapture: Data?
 
     /// 最新一張畫面（ReplayKit 畫面不變時不會送新影格，所以要留著給「截取」用）
     private var latest: (CVPixelBuffer, CGImagePropertyOrientation)?
@@ -115,41 +116,41 @@ class SampleHandler: RPBroadcastSampleHandler {
                 let wasForeground = config.appForeground
                 config = c
                 lock.unlock()
-                if c.appForeground && !wasForeground { sendBestSnapshot() }
+                if c.appForeground && !wasForeground { sendLastCapture() }
             }
         case "requestSnapshot":
-            sendBestSnapshot()
+            sendLastCapture()
         case "resend":
             lastSentText = ""
         case "capture":
-            captureNow()
+            captureNow(m.region)
         default: break
         }
     }
 
-    private func sendBestSnapshot() {
-        lock.lock()
-        let now = CACurrentMediaTime()
-        // 挑 0.8 秒以前的（避開切換 App 的動畫），沒有就給最新的
-        let pick = snapshots.last(where: { now - $0.0 >= 0.8 }) ?? snapshots.last
-        lock.unlock()
-        if let pick {
-            client?.send(LinkMessage(type: "snapshot", image: pick.1))
-        }
+    private func sendLastCapture() {
+        lock.lock(); let d = lastCapture; lock.unlock()
+        if let d { client?.send(LinkMessage(type: "snapshot", image: d)) }
     }
 
-    /// 立刻辨識最新一張畫面（不管畫面有沒有變）
-    private func captureNow() {
+    /// 按鍵截取：拿最新一張畫面辨識指定範圍，回傳縮圖＋每塊文字的位置
+    private func captureNow(_ region: NormRect?) {
         lock.lock()
         guard let l = latest, !busy else { lock.unlock(); return }
         let pb = l.0, o = l.1
         busy = true
         let cfg = config
         lock.unlock()
+        let r = (region ?? cfg.region).clamped
         work.async { [weak self] in
             guard let self else { return }
-            self.lastSentText = ""   // 強制回傳，讓使用者看到有反應
-            autoreleasepool { self.recognize(pb, o, cfg) }
+            autoreleasepool {
+                let blocks = self.ocrBlocks(pb, o, region: r, langHint: cfg.langHint)
+                let jpg = self.jpeg(pb, o, width: 720)
+                let lang = Self.detectLang(blocks.map(\.text).joined(separator: "\n"))
+                self.lock.lock(); if let jpg { self.lastCapture = jpg }; self.lock.unlock()
+                self.client?.send(LinkMessage(type: "captured", lang: lang, image: jpg, region: r, blocks: blocks))
+            }
             self.lock.lock(); self.busy = false; self.lock.unlock()
         }
     }
@@ -158,7 +159,6 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video else { return }
-        let now = CACurrentMediaTime()
 
         var orientation = CGImagePropertyOrientation.up
         if let n = CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil) as? NSNumber,
@@ -167,62 +167,38 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
         guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
+        let now = CACurrentMediaTime()
         lock.lock()
-        latest = (pb, orientation)
+        latest = (pb, orientation)          // 只記住最新一張，不做任何處理
         let cfg = config
+        // 只有「自動連續翻譯」模式才會定時辨識
         let needOCR = !cfg.appForeground && !cfg.manual && !cfg.paused
             && now - lastOCR >= max(cfg.interval, 0.3)
-        let needSnap = !cfg.appForeground && now - lastSnap >= 1.0
-        if busy || (!needOCR && !needSnap) { lock.unlock(); return }
+        if busy || !needOCR { lock.unlock(); return }
         busy = true
-        if needOCR { lastOCR = now }
-        if needSnap { lastSnap = now }
+        lastOCR = now
         lock.unlock()
 
         work.async { [weak self] in
             guard let self else { return }
-            autoreleasepool {
-                if needSnap { self.makeSnapshot(pb, orientation, now) }
-                if needOCR { self.recognize(pb, orientation, cfg) }
-            }
+            autoreleasepool { self.recognizeAuto(pb, orientation, cfg) }
             self.lock.lock(); self.busy = false; self.lock.unlock()
         }
     }
 
-    private func makeSnapshot(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, _ t: CFTimeInterval) {
+    private func jpeg(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, width: CGFloat) -> Data? {
         var img = CIImage(cvPixelBuffer: pb).oriented(o)
-        let scale = 540.0 / max(img.extent.width, 1)
+        let scale = width / max(img.extent.width, 1)
         img = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-              let jpg = ci.jpegRepresentation(of: img, colorSpace: cs,
-                                              options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.6])
-        else { return }
-        lock.lock()
-        snapshots.append((t, jpg))
-        if snapshots.count > 4 { snapshots.removeFirst() }
-        lock.unlock()
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return ci.jpegRepresentation(of: img, colorSpace: cs,
+                                     options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.7])
     }
 
-    private func recognize(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, _ cfg: ExtConfig) {
-        let r = cfg.region.clamped
-        let req = VNRecognizeTextRequest()
-        req.recognitionLevel = .accurate
-        req.usesLanguageCorrection = true
-        switch cfg.langHint {
-        case "en": req.recognitionLanguages = ["en-US"]
-        default:   req.recognitionLanguages = ["ja-JP", "en-US"]
-        }
-        // Vision 座標原點在左下
-        req.regionOfInterest = CGRect(x: r.x, y: 1 - r.y - r.h, width: r.w, height: r.h)
-
-        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
-        do { try handler.perform([req]) } catch { return }
-
-        let lines: [(String, CGRect)] = (req.results ?? []).compactMap { obs in
-            guard let c = obs.topCandidates(1).first, c.confidence > 0.3 else { return nil }
-            return (c.string, obs.boundingBox)
-        }
-        let paragraphs = Self.group(lines)
+    /// 自動連續模式：只回傳段落文字
+    private func recognizeAuto(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, _ cfg: ExtConfig) {
+        let blocks = ocrBlocks(pb, o, region: cfg.region.clamped, langHint: cfg.langHint)
+        let paragraphs = blocks.map(\.text)
         let joined = paragraphs.joined(separator: "\n")
         guard joined != lastSentText else { return }
         lastSentText = joined
@@ -235,25 +211,98 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
     }
 
+    // MARK: - OCR
+
+    /// 辨識範圍內的文字，排除子母畫面自己（紫紅框內），合併成段落，位置換成整個螢幕座標（左上為原點）
+    private func ocrBlocks(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation,
+                           region r: NormRect, langHint: String) -> [OCRBlock] {
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = true
+        switch langHint {
+        case "en": req.recognitionLanguages = ["en-US"]
+        default:   req.recognitionLanguages = ["ja-JP", "en-US"]
+        }
+        // Vision 座標原點在左下
+        req.regionOfInterest = CGRect(x: r.x, y: 1 - r.y - r.h, width: r.w, height: r.h)
+
+        let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
+        do { try handler.perform([req]) } catch { return [] }
+
+        let own = findOwnWindow(pb, o)
+        let lines: [(String, CGRect)] = (req.results ?? []).compactMap { obs in
+            guard let c = obs.topCandidates(1).first, c.confidence > 0.3 else { return nil }
+            // boundingBox 是相對於 regionOfInterest、左下原點 → 換成整個畫面、左上原點
+            let b = obs.boundingBox
+            let x = r.x + Double(b.minX) * r.w
+            let w = Double(b.width) * r.w
+            let h = Double(b.height) * r.h
+            let y = r.y + (1 - Double(b.maxY)) * r.h
+            let box = CGRect(x: x, y: y, width: w, height: h)
+            if let own, own.contains(CGPoint(x: box.midX, y: box.midY)) { return nil }
+            return (c.string, box)
+        }
+        return Self.group(lines)
+    }
+
+    /// 在縮小的畫面裡找紫紅色細框（子母畫面），回傳它的範圍（0~1、左上原點）
+    private func findOwnWindow(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation) -> CGRect? {
+        var img = CIImage(cvPixelBuffer: pb).oriented(o)
+        let w = 160.0
+        let s = w / max(img.extent.width, 1)
+        img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        let e = img.extent.integral
+        let W = Int(e.width), H = Int(e.height)
+        guard W > 0, H > 0, W * H < 1_000_000 else { return nil }
+        var buf = [UInt8](repeating: 0, count: W * H * 4)
+        ci.render(img, toBitmap: &buf, rowBytes: W * 4, bounds: e, format: .RGBA8,
+                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        var minX = W, minY = H, maxX = -1, maxY = -1, n = 0
+        for y in 0..<H {
+            for x in 0..<W {
+                let i = (y * W + x) * 4
+                let rr = buf[i], g = buf[i + 1], b = buf[i + 2]
+                if rr > 180 && b > 180 && g < 90 {
+                    n += 1
+                    minX = min(minX, x); maxX = max(maxX, x)
+                    minY = min(minY, y); maxY = max(maxY, y)
+                }
+            }
+        }
+        guard n >= 12, maxX > minX, maxY > minY else { return nil }
+        // CIImage 的點陣圖第一列是畫面最上方
+        let pad = 2.0
+        return CGRect(x: (Double(minX) - pad) / Double(W), y: (Double(minY) - pad) / Double(H),
+                      width: (Double(maxX - minX) + pad * 2) / Double(W),
+                      height: (Double(maxY - minY) + pad * 2) / Double(H))
+    }
+
     // MARK: - Text helpers
 
-    /// 把 OCR 的每一行依上下距離合併成段落
-    static func group(_ lines: [(String, CGRect)]) -> [String] {
-        guard !lines.isEmpty else { return [] }
-        let sorted = lines.sorted {
-            abs($0.1.midY - $1.1.midY) < min($0.1.height, $1.1.height) * 0.5
-                ? $0.1.minX < $1.1.minX
-                : $0.1.midY > $1.1.midY
+    /// 把上下相鄰、左右有重疊的行合併成一塊（段落），位置取聯集
+    static func group(_ lines: [(String, CGRect)]) -> [OCRBlock] {
+        let sorted = lines.sorted { $0.1.minY < $1.1.minY }
+        var blocks: [(lines: [String], box: CGRect, last: CGRect)] = []
+        for (text, box) in sorted {
+            if let i = blocks.lastIndex(where: { b in
+                let gap = box.minY - b.last.maxY
+                let h = max(b.last.height, box.height)
+                let overlap = box.minX < b.last.maxX && box.maxX > b.last.minX
+                return overlap && gap < h * 0.9 && gap > -h * 0.5
+            }) {
+                blocks[i].lines.append(text)
+                blocks[i].box = blocks[i].box.union(box)
+                blocks[i].last = box
+            } else {
+                blocks.append((lines: [text], box: box, last: box))
+            }
         }
-        var paras: [[String]] = [[sorted[0].0]]
-        var prev = sorted[0].1
-        for (text, box) in sorted.dropFirst() {
-            let gap = prev.minY - box.maxY
-            let h = max(prev.height, box.height)
-            if gap > h * 0.9 { paras.append([text]) } else { paras[paras.count - 1].append(text) }
-            prev = box
+        return blocks.compactMap { b in
+            let t = joinLines(b.lines)
+            guard !t.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            return OCRBlock(text: t, box: NormRect(x: Double(b.box.minX), y: Double(b.box.minY),
+                                                   w: Double(b.box.width), h: Double(b.box.height)))
         }
-        return paras.map { joinLines($0) }.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
     static func joinLines(_ ls: [String]) -> String {

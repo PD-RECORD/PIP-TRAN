@@ -16,6 +16,13 @@ struct RegionPreset: Identifiable, Equatable {
     ]
 }
 
+/// 按鍵截取的結果：整個畫面的縮圖、辨識範圍、每塊文字（翻好後換成中文）
+struct Overlay {
+    var image: UIImage
+    var crop: NormRect
+    var blocks: [OCRBlock]
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     static weak var shared: AppModel?
@@ -35,6 +42,8 @@ final class AppModel: ObservableObject {
     @Published var linkStatus = "啟動中…"
     /// 暫時顯示在子母畫面的提示（例如還沒開始廣播）
     private var notice = ""
+    /// 上一次按鍵截取並翻譯好的畫面
+    private var overlay: Overlay?
 
     @AppStorage("engine") var engineRaw = Engine.auto.rawValue
     @AppStorage("fontSize") var fontSize = 34.0
@@ -100,10 +109,10 @@ final class AppModel: ObservableObject {
 
     // MARK: - 子母畫面按鈕 / 捷徑
 
-    /// ▶：手動模式＝截取一次；自動模式＝繼續
+    /// ▶：手動模式＝全螢幕截取翻譯；自動模式＝繼續
     func playPressed() {
         if manualMode {
-            captureNow()
+            captureNow(.full)
             pip.setPausedIcon(true)       // 保持 ▶ 圖示，方便下一次再按
         } else {
             config.paused = false
@@ -121,8 +130,9 @@ final class AppModel: ObservableObject {
         refreshPiP()
     }
 
-    /// 截取目前畫面並翻譯（子母畫面 ▶、捷徑、App 內按鈕都走這裡）
-    func captureNow() {
+    /// 截取目前畫面並翻譯（子母畫面 ▶ ⏪ ⏩、App 內按鈕都走這裡）
+    /// region 沒給就用目前選的範圍
+    func captureNow(_ region: NormRect? = nil) {
         guard broadcasting else {
             notice = "還沒連上螢幕廣播：請回到 PiP翻譯，按「1. 螢幕廣播」的紅色按鈕 → 選 PiP翻譯 → 開始直播"
             refreshPiP()
@@ -131,7 +141,7 @@ final class AppModel: ObservableObject {
         notice = ""
         busy = true
         refreshPiP()
-        server.send(LinkMessage(type: "capture"))
+        server.send(LinkMessage(type: "capture", region: region ?? preset.rect ?? customRegion))
         // 沒回應時恢復標題，並告訴使用者
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self, self.busy else { return }
@@ -141,12 +151,25 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 手動模式：⏩ 換到下一個範圍並翻譯，⏪ 用目前範圍再翻一次
+    /// 自動模式：⏪ ⏩ 切換範圍
     func cyclePreset(_ d: Int) {
+        if manualMode {
+            if d > 0 {
+                // ▶ 已經是全螢幕，所以 ⏩ 只在其他範圍之間輪流
+                let list = RegionPreset.all.filter { $0.id != 0 }
+                let i = list.firstIndex { $0.id == presetID } ?? -1
+                presetID = list[(i + 1) % list.count].id
+                applyPreset()
+            }
+            captureNow()
+            return
+        }
         let n = RegionPreset.all.count
         let i = RegionPreset.all.firstIndex { $0.id == presetID } ?? 0
         presetID = RegionPreset.all[((i + d) % n + n) % n].id
         applyPreset()
-        if manualMode { captureNow() } else { refreshPiP() }
+        refreshPiP()
     }
 
     func applyPreset() {
@@ -156,6 +179,7 @@ final class AppModel: ObservableObject {
 
     func setManual(_ m: Bool) {
         manualMode = m
+        if !m { overlay = nil }
         config.manual = m
         config.paused = false
         pushConfig()
@@ -196,17 +220,24 @@ final class AppModel: ObservableObject {
 
     var header: String {
         let mode: String
-        if busy { mode = "辨識中…" }
-        else if manualMode { mode = "▶ 截取" }
-        else { mode = config.paused ? "已暫停" : "自動" }
+        if manualMode {
+            if busy { return "辨識中…" }
+            return "▶ 全螢幕　⏪ 再翻「\(preset.name)」　⏩ 換範圍"
+        }
+        mode = config.paused ? "已暫停" : "自動"
         return "範圍：\(preset.name)　\(mode)　⏪⏩ 換範圍"
     }
 
     func refreshPiP() {
         let placeholder = manualMode ? "按子母畫面的 ▶ 截取目前畫面並翻譯" : ""
+        let style = PiPManager.Style(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header)
+        if notice.isEmpty, manualMode, let o = overlay {
+            pip.showOverlay(image: o.image, crop: o.crop, blocks: o.blocks, style: style)
+            return
+        }
         let text = !notice.isEmpty ? notice : (translated.isEmpty ? placeholder : translated)
         pip.show(translated: text, original: notice.isEmpty ? original : "",
-                 style: .init(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header))
+                 style: style)
     }
 
     // MARK: - 收到擴充的資料
@@ -217,6 +248,9 @@ final class AppModel: ObservableObject {
             let wasDown = !broadcasting
             lastHeartbeat = Date()
             if wasDown && !notice.isEmpty { notice = ""; refreshPiP() }
+        case "captured":
+            lastHeartbeat = Date()
+            handleCaptured(m)
         case "snapshot":
             lastHeartbeat = Date()
             if let d = m.image, let img = UIImage(data: d) { snapshot = img }
@@ -244,9 +278,48 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// 按鍵截取的結果：先顯示縮圖，翻好後把中文貼回每塊原文的位置
+    private func handleCaptured(_ m: LinkMessage) {
+        seq += 1
+        let mySeq = seq
+        guard let d = m.image, let img = UIImage(data: d) else {
+            busy = false
+            notice = "截取失敗，請再按一次"
+            refreshPiP()
+            return
+        }
+        snapshot = img
+        let crop = m.region ?? .full
+        // 子母畫面已由擴充靠紫紅框排除；這裡只再擋掉明顯是我們自己顯示的字
+        let blocks = (m.blocks ?? []).filter { !isOwnOutput($0.text, strict: false) }
+        original = blocks.map(\.text).joined(separator: "\n")
+        if blocks.isEmpty {
+            busy = false
+            overlay = Overlay(image: img, crop: crop, blocks: [])
+            notice = "（範圍內沒有找到英文或日文）"
+            refreshPiP()
+            return
+        }
+        notice = ""
+        busy = true
+        overlay = Overlay(image: img, crop: crop, blocks: blocks)   // 翻譯好之前先顯示原文
+        refreshPiP()
+        let lang = config.langHint == "auto" ? (m.lang ?? "en") : config.langHint
+        Task {
+            let out = await translator.translate(blocks.map(\.text), lang: lang, engine: engine)
+            guard mySeq == self.seq else { return }   // 已有更新的結果
+            self.busy = false
+            self.translated = out.joined(separator: "\n")
+            var done = blocks
+            for i in done.indices where i < out.count { done[i].text = out[i] }
+            self.overlay = Overlay(image: img, crop: crop, blocks: done)
+            self.refreshPiP()
+        }
+    }
+
     /// 子母畫面本身也會被錄到；把「看起來是我們自己顯示的中文」濾掉
-    private func isOwnOutput(_ p: String) -> Bool {
-        if p.contains("範圍：") || p.contains("⏪") { return true }
+    private func isOwnOutput(_ p: String, strict: Bool = true) -> Bool {
+        if p.contains("範圍：") || p.contains("⏪") || p.contains("⏩") { return true }
         var kana = 0, han = 0, latin = 0
         for u in p.unicodeScalars {
             switch u.value {
@@ -262,6 +335,7 @@ final class AppModel: ObservableObject {
         let chars = p.filter { !$0.isWhitespace && !$0.isPunctuation }
         guard !chars.isEmpty else { return true }
         let hit = chars.filter { mine.contains($0) }.count
+        if !strict && translated.isEmpty { return false }
         return Double(hit) / Double(chars.count) > 0.6 || translated.isEmpty
     }
 }
