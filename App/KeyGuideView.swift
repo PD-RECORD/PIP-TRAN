@@ -12,7 +12,7 @@ private struct GuideStep: View {
             Text("\(n). \(title)").font(.headline)
             Text(LocalizedStringKey(detail)).font(.callout)
             if let (label, url) = link, let u = URL(string: url) {
-                Link(label, destination: u).font(.callout)
+                SwiftUI.Link(label, destination: u).font(.callout)
             }
         }
         .padding(.vertical, 4)
@@ -46,13 +46,13 @@ struct GoogleKeyGuideView: View {
             Section("建議：設定預算提醒") {
                 Text("在「帳單 → 預算與快訊」建立預算（例如每月 1 美元），用到 50%、90%、100% 時會寄信通知你。注意：預算只會提醒，不會自動停止扣款。")
                     .font(.callout)
-                Link("開啟預算與快訊", destination: URL(string: "https://console.cloud.google.com/billing/budgets")!)
+                SwiftUI.Link("開啟預算與快訊", destination: URL(string: "https://console.cloud.google.com/billing/budgets")!)
                     .font(.callout)
             }
             Section("費用（撰寫時，2026 年 12 月）") {
                 Text("每月前 50 萬字免費，超過後每 100 萬字約 20 美元；空格和標點也算字數。費用由 Google 直接向你收，PiP翻譯 不收任何費用。")
                     .font(.callout)
-                Link("Google 官方設定說明", destination: URL(string: "https://docs.cloud.google.com/translate/docs/setup")!)
+                SwiftUI.Link("Google 官方設定說明", destination: URL(string: "https://docs.cloud.google.com/translate/docs/setup")!)
                     .font(.callout)
             }
         }
@@ -85,7 +85,7 @@ struct ClaudeKeyGuideView: View {
             Section("費用（撰寫時，2026 年 12 月）") {
                 Text("Haiku 5.5：每 100 萬 token 輸入 0.10、輸出 0.50 美元，粗估 1 美元可翻兩千多個畫面。Sonnet 5.5：輸入 2、輸出 10 美元，翻得更自然但約貴 20 倍。儲值用完就會停，不會超額扣款。費用由 Anthropic 直接向你收，PiP翻譯 不收任何費用。")
                     .font(.callout)
-                Link("Anthropic 官方價格說明", destination: URL(string: "https://platform.claude.com/docs/en/about-claude/pricing")!)
+                SwiftUI.Link("Anthropic 官方價格說明", destination: URL(string: "https://platform.claude.com/docs/en/about-claude/pricing")!)
                     .font(.callout)
             }
         }
