@@ -56,6 +56,9 @@ final class AppModel: ObservableObject {
     private var ocrPending = false
     private var wasBroadcasting = false
     private var lastTick = Date()
+    /// iPhone 正在錄影（多半是控制中心的螢幕錄影，存到照片），但不是我們的廣播
+    @Published var otherRecording = false
+    private var capturedSince: Date?
     /// 暫時顯示在子母畫面的提示（例如還沒開始廣播）
     private var notice = ""
     /// 上一次按鍵截取並翻譯好的畫面
@@ -141,6 +144,20 @@ final class AppModel: ObservableObject {
         lastTick = t
         now = t
         let b = broadcasting
+        // 螢幕正在被錄，卻一直沒收到我們擴充的訊號 → 是別的錄影
+        if UIScreen.main.isCaptured && !b {
+            if capturedSince == nil { capturedSince = t }
+        } else {
+            capturedSince = nil
+        }
+        let other = capturedSince.map { t.timeIntervalSince($0) > 8 } ?? false
+        if other != otherRecording {
+            otherRecording = other
+            if other {
+                Diag.log("iPhone 正在錄影，但不是 PiP翻譯 的廣播（多半是控制中心的螢幕錄影，存到照片）", .error)
+            }
+            refreshPiP()
+        }
         if b != wasBroadcasting {
             wasBroadcasting = b
             if b {
@@ -193,7 +210,9 @@ final class AppModel: ObservableObject {
             Diag.log("要截取，但螢幕廣播沒有連線，沒辦法截圖", .error)
             lastCaptureOK = false
             lastCaptureText = "廣播未連線"
-            notice = "螢幕廣播沒有在跑，翻不了。回到 PiP翻譯 按紅色按鈕 → 選 PiP翻譯 → 開始直播。iPhone 的「螢幕錄影」開著時不能同時廣播，要先停掉。"
+            notice = otherRecording
+                ? "現在是 iPhone 的「螢幕錄影」（存到照片），不是翻譯用的廣播。點最上面的紅點停止錄影，再回 PiP翻譯 按「開始螢幕廣播」→ 選 PiP翻譯。"
+                : "螢幕廣播沒有在跑，翻不了。回到 PiP翻譯 按「開始螢幕廣播」→ 在清單裡選 PiP翻譯 → 開始直播。"
             refreshPiP()
             return
         }
@@ -293,7 +312,8 @@ final class AppModel: ObservableObject {
         if manualMode {
             if busy { return "辨識中…" }
             if lastTranslateOK == false { return "翻譯失敗，顯示原文（詳見 App 的診斷記錄）" }
-            return broadcasting ? "已連線　範圍：\(preset.name)" : "螢幕廣播未連線"
+            if broadcasting { return "已連線　範圍：\(preset.name)" }
+            return otherRecording ? "錄影中，但不是 PiP翻譯 的廣播" : "螢幕廣播未連線"
         }
         mode = config.paused ? "已暫停" : "自動"
         return "範圍：\(preset.name)　\(mode)　左右鍵換範圍"

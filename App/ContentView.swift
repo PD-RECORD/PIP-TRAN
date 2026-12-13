@@ -54,19 +54,39 @@ private struct Inner: View {
                 } header: { Text("怎麼用（不用回到本 App）") }
 
                 Section {
-                    HStack {
-                        BroadcastButton().frame(width: 44, height: 44)
-                        VStack(alignment: .leading) {
-                            Text(m.broadcasting ? "● 廣播中，已連線" : "○ 尚未連線")
-                                .foregroundStyle(m.broadcasting ? .green : .secondary)
-                            Text("點左邊按鈕 → 選「PiP翻譯」→ 開始直播")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                    Text(m.broadcasting ? "● 廣播中，已連線" : "○ 尚未連線")
+                        .font(.headline)
+                        .foregroundStyle(m.broadcasting ? .green : .secondary)
+                    if m.otherRecording {
+                        Text("⚠️ 現在開著的是 iPhone 的「螢幕錄影」（會存到照片），不是 PiP翻譯 的廣播，所以翻不了。請點螢幕最上面的紅點 → 停止，再按下面的紅色按鈕。")
+                            .font(.callout).foregroundStyle(.red)
                     }
+                    if !BroadcastButton.hasExtension {
+                        Text("❌ 這次安裝的 PiP翻譯 少了「螢幕廣播」這個部分，按紅色按鈕後清單裡不會出現 PiP翻譯。這是安裝工具把它拿掉了，要換一種會保留它的安裝方式。")
+                            .font(.callout).foregroundStyle(.red)
+                    }
+                    HStack {
+                        Button {
+                            BroadcastButton.open()
+                        } label: {
+                            Label("開始螢幕廣播", systemImage: "record.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                        .disabled(m.broadcasting)
+                        BroadcastButton().frame(width: 44, height: 44)
+                    }
+                    Text("""
+                    按紅色按鈕後，iPhone 會跳出「螢幕廣播」清單：
+                    ① 在清單裡點「PiP翻譯」，讓它打勾（不要選「照片」，選照片只是普通錄影）
+                    ② 按清單下方的「開始直播」（或「開始廣播」），等倒數 3 秒
+                    ③ 點清單外面關掉它，這裡會變成綠色「廣播中，已連線」
+                    """).font(.callout)
                     LabeledContent("主程式", value: m.linkStatus)
                         .font(.caption)
                 } header: { Text("1. 螢幕廣播（擷取畫面）") } footer: {
-                    Text("iPhone 同一時間只能有一個螢幕錄影或廣播。用控制中心「螢幕錄影」錄影時，PiP翻譯 的廣播就跑不起來，要先停掉錄影。按左邊按鈕時確認選的是「PiP翻譯」而不是「照片」，再開始直播；連上後這裡會顯示已連線。連不上的話約 20 秒後系統會跳出原因。")
+                    Text("不要用控制中心的「螢幕錄影」按鈕，那個會錄到照片，翻譯拿不到畫面。iPhone 同一時間只能有一個錄影或廣播，所以普通錄影開著時，PiP翻譯 的廣播也開不起來。連不上的話約 20 秒後系統會跳出原因。")
                 }
 
                 Section {
@@ -180,11 +200,28 @@ private struct Inner: View {
 
 /// 系統的「開始螢幕廣播」按鈕，預先選好本 App 的擴充
 struct BroadcastButton: UIViewRepresentable {
+    /// 畫面上的系統按鈕；大的紅色按鈕靠它打開廣播清單
+    private static weak var current: RPSystemBroadcastPickerView?
+    static let hasExtension = extensionBundleID() != nil
+
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
         let v = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
         v.preferredExtension = Self.extensionBundleID()
         v.showsMicrophoneButton = false
+        Self.current = v
         return v
+    }
+
+    /// 打開系統的「螢幕廣播」清單（等同點系統按鈕）
+    static func open() {
+        Diag.log("按了「開始螢幕廣播」")
+        guard let v = current,
+              let b = v.subviews.compactMap({ $0 as? UIButton }).first ?? v.subviews.flatMap(\.subviews).compactMap({ $0 as? UIButton }).first
+        else {
+            Diag.log("找不到系統的廣播按鈕，請改按旁邊的小圓圈", .error)
+            return
+        }
+        b.sendActions(for: .touchUpInside)
     }
     func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
 

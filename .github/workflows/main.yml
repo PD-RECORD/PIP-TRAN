@@ -66,6 +66,8 @@ jobs:
       # 每次編譯成功都放到 GitHub Release，手機上點連結就能直接下載 .ipa（不用登入、不用解壓縮）
       # main 分支是正式版（/releases/latest/download/PiPTranslator.ipa 會指向最新一版），其他分支標成預先發行版
       - name: Publish IPA to GitHub Release
+        # 只想確認能編譯、還不要給使用者的版本，在 commit 訊息加 [no-release]
+        if: ${{ !contains(github.event.head_commit.message, '[no-release]') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
