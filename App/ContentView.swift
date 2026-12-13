@@ -45,7 +45,7 @@ private struct Inner: View {
                     1. 下面「螢幕廣播」開始直播
                     2. 開啟子母畫面，回到任何 App
                     3. 在子母畫面上點一下叫出按鈕：
-                       中間 ▶：全螢幕拍一張並翻譯
+                       中間鍵（⏸ 圖示）：全螢幕拍一張並翻譯
                        右邊（往前 10 秒圖示）：換下一個範圍（上半／下半／字幕區／中間／自訂）並翻譯
                        左邊（倒退 10 秒圖示）：用目前範圍再翻一次
                        （iOS 不讓 App 改子母畫面的按鈕圖示，所以左右鍵是系統的 10 秒圖示，浮窗下方會標出每顆的用途）
@@ -91,7 +91,7 @@ private struct Inner: View {
 
                 Section {
                     Picker("模式", selection: Binding(get: { m.manualMode }, set: { m.setManual($0) })) {
-                        Text("按 ▶ 才截取").tag(true)
+                        Text("按鍵才截取").tag(true)
                         Text("自動連續翻譯").tag(false)
                     }
                     .pickerStyle(.segmented)

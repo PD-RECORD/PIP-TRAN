@@ -149,7 +149,9 @@ final class AppModel: ObservableObject {
         pip.onWillStart = { [weak self] in self?.updateKeepAlive(force: true) }
         applyPiPSize()
         pip.setup()
-        pip.setPausedIcon(manualMode || config.paused)
+        // 手動模式一直報「播放中」：iOS 只有在播放中才會讓子母畫面的按鈕幾秒後自己消失，
+        // 暫停中的話按鈕會一直蓋在畫面上，把譯文擋住
+        pip.setPausedIcon(!manualMode && config.paused)
         refreshPiP()
 
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -223,10 +225,10 @@ final class AppModel: ObservableObject {
 
     /// ▶：手動模式＝全螢幕截取翻譯；自動模式＝繼續
     func playPressed() {
-        Diag.log("按了子母畫面中間 ▶")
+        Diag.log("按了子母畫面中間鍵")
         if manualMode {
             captureNow(.full)
-            pip.setPausedIcon(true)       // 保持 ▶ 圖示，方便下一次再按
+            pip.setPausedIcon(false)      // 保持「播放中」，按鈕才會自己消失、不擋譯文
         } else {
             config.paused = false
             pushConfig()
@@ -236,7 +238,8 @@ final class AppModel: ObservableObject {
     }
 
     func pausePressed() {
-        if manualMode { pip.setPausedIcon(true); return }
+        // 手動模式中間鍵顯示 ⏸，按下去一樣是全螢幕翻譯
+        if manualMode { playPressed(); return }
         config.paused = true
         pushConfig()
         pip.setPausedIcon(true)
@@ -359,7 +362,7 @@ final class AppModel: ObservableObject {
         config.manual = m
         config.paused = false
         pushConfig()
-        pip.setPausedIcon(m)
+        pip.setPausedIcon(false)
         refreshPiP()
     }
 
@@ -410,7 +413,7 @@ final class AppModel: ObservableObject {
     }
 
     func refreshPiP() {
-        let placeholder = manualMode ? "點一下浮窗叫出按鈕，按中間 ▶ 翻譯整個畫面" : ""
+        let placeholder = manualMode ? "點一下浮窗叫出按鈕，按中間鍵翻譯整個畫面" : ""
         var style = PiPManager.Style(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header)
         // 系統按鈕圖示改不了（左右是 10 秒圖示），在按鈕下方標出用途
         if manualMode { style.legend = ["再翻「\(preset.name)」", "全螢幕翻譯", "換範圍翻譯"] }
