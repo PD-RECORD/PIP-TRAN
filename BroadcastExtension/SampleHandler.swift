@@ -178,7 +178,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         case "resend":
             lastSentText = ""
         case "capture":
-            captureNow(m.region, appOCR: m.appOCR ?? false)
+            captureNow(m.region, appOCR: m.appOCR ?? false, nearSize: m.nearSize ?? 0)
         default: break
         }
     }
@@ -190,7 +190,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     /// 按鍵截取：拿最新一張畫面辨識指定範圍，回傳縮圖＋每塊文字的位置。
     /// appOCR＝true 時不在擴充裡辨識（擴充記憶體上限約 50MB），只回傳清楚的截圖給主程式辨識。
-    private func captureNow(_ region: NormRect?, appOCR: Bool) {
+    private func captureNow(_ region: NormRect?, appOCR: Bool, nearSize: Double) {
         lock.lock()
         guard let l = latest else {
             lock.unlock()
@@ -203,11 +203,25 @@ class SampleHandler: RPBroadcastSampleHandler {
         busy = true
         let cfg = config
         lock.unlock()
-        let r = (region ?? cfg.region).clamped
+        let given = (region ?? cfg.region).clamped
         work.async { [weak self] in
             guard let self else { return }
             autoreleasepool {
                 let t0 = CACurrentMediaTime()
+                var r = given
+                if nearSize > 0 {
+                    // 依子母畫面現在的位置決定範圍
+                    let own = TextOCR.findOwnWindow(CIImage(cvPixelBuffer: pb).oriented(o), ci: self.ci)
+                    if let near = TextOCR.regionNear(window: own, size: nearSize) {
+                        r = near.rect
+                        self.log(String(format: "%@：高 %.0f%%～%.0f%%、寬 %.0f%%～%.0f%%", near.name,
+                                                  near.rect.y * 100, (near.rect.y + near.rect.h) * 100,
+                                                  near.rect.x * 100, (near.rect.x + near.rect.w) * 100))
+                    } else {
+                        self.log("畫面裡找不到子母畫面（或浮窗上下都沒有空間），改翻全螢幕")
+                        r = .full
+                    }
+                }
                 if appOCR {
                     let w = min(1170, CGFloat(CVPixelBufferGetWidth(pb)))
                     let jpg = self.jpeg(pb, o, width: w, quality: 0.8)
@@ -284,9 +298,16 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     /// 自動連續模式：只回傳段落文字
     private func recognizeAuto(_ pb: CVPixelBuffer, _ o: CGImagePropertyOrientation, _ cfg: ExtConfig) {
+        var region = cfg.region.clamped
+        if cfg.nearSize > 0 {
+            // 跟著子母畫面：每次都依浮窗現在的位置決定範圍；找不到浮窗就先不翻
+            let own = TextOCR.findOwnWindow(CIImage(cvPixelBuffer: pb).oriented(o), ci: ci)
+            guard let near = TextOCR.regionNear(window: own, size: cfg.nearSize) else { return }
+            region = near.rect
+        }
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
         let blocks = (try? TextOCR.blocks(handler: handler, image: CIImage(cvPixelBuffer: pb).oriented(o),
-                                          ci: ci, region: cfg.region.clamped, langHint: cfg.langHint)) ?? []
+                                          ci: ci, region: region, langHint: cfg.langHint)) ?? []
         let paragraphs = blocks.map(\.text)
         let joined = paragraphs.joined(separator: "\n")
         guard joined != lastSentText else { return }

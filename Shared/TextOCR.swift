@@ -38,9 +38,35 @@ enum TextOCR {
         return group(lines)
     }
 
+    /// 「浮窗上方」範圍：子母畫面正上方、寬度跟著浮窗的一塊，高度＝螢幕的 size（例如 1/3）。
+    /// 子母畫面是不透明的，蓋住的字拍不到，所以翻緊貼在它上面的那一段。
+    /// 浮窗上方空間不夠時改翻它下方。找不到浮窗回傳 nil。
+    static func regionNear(window w: CGRect?, size: Double) -> (rect: NormRect, name: String)? {
+        guard let w else { return nil }
+        // 寬度＝浮窗左右各多留一點；太窄（不到半個螢幕）時以浮窗為中心放寬到一半，免得句子被切斷
+        let margin = 0.06
+        var x0 = max(0, Double(w.minX) - margin), x1 = min(1, Double(w.maxX) + margin)
+        if x1 - x0 < 0.5 {
+            let c = (x0 + x1) / 2
+            x0 = min(max(0, c - 0.25), 0.5); x1 = x0 + 0.5
+        }
+        let band = min(max(size, 0.1), 1)
+        let top = Double(w.minY), bottom = Double(w.maxY)
+        // 上方至少要有一半的高度可用，不然改翻下方（浮窗貼在最上面時）
+        if top >= min(band / 2, 0.08) || top >= 1 - bottom {
+            let y0 = max(0, top - band)
+            guard top - y0 > 0.03 else { return nil }
+            return (NormRect(x: x0, y: y0, w: x1 - x0, h: top - y0), "浮窗上方")
+        }
+        let h = min(band, 1 - bottom)
+        guard h > 0.03 else { return nil }
+        return (NormRect(x: x0, y: bottom, w: x1 - x0, h: h), "浮窗下方")
+    }
+
     /// 在縮小的畫面裡找紫紅色細框（子母畫面），回傳它的範圍（0~1、左上原點）
     static func findOwnWindow(_ src: CIImage, ci: CIContext) -> CGRect? {
-        let w = 160.0
+        // 320 寬：浮窗縮小時外框很細，太小的圖會漏掉
+        let w = 320.0
         let s = w / max(src.extent.width, 1)
         let img = src.transformed(by: CGAffineTransform(scaleX: s, y: s))
         let e = img.extent.integral
@@ -54,14 +80,15 @@ enum TextOCR {
             for x in 0..<W {
                 let i = (y * W + x) * 4
                 let rr = buf[i], g = buf[i + 1], b = buf[i + 2]
-                if rr > 180 && b > 180 && g < 90 {
+                // 子母畫面的按鈕出現時，系統會把整個浮窗調暗，紫紅色會變暗，所以門檻放寬
+                if rr > 110 && b > 110 && g < 70 && abs(Int(rr) - Int(b)) < 70 {
                     n += 1
                     minX = min(minX, x); maxX = max(maxX, x)
                     minY = min(minY, y); maxY = max(maxY, y)
                 }
             }
         }
-        guard n >= 12, maxX > minX, maxY > minY else { return nil }
+        guard n >= 60, maxX > minX, maxY > minY else { return nil }
         // CIImage 的點陣圖第一列是畫面最上方
         let pad = 2.0
         return CGRect(x: (Double(minX) - pad) / Double(W), y: (Double(minY) - pad) / Double(H),

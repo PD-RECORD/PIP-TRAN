@@ -126,6 +126,14 @@ final class PiPManager: NSObject, ObservableObject {
                                                     height: size.height - legendTop - 12), totalWidth: size.width, dark: style.dark)
                 box.size.height = size.height * 0.36 - box.minY
             }
+            let origs = original.components(separatedBy: "\n").filter { !$0.isEmpty }
+            let ts = translated.components(separatedBy: "\n")
+            if style.showOriginal && !origs.isEmpty && origs.count == ts.count {
+                // 原文一句（小字、淡色）、譯文一句（大字），看得出翻了哪幾句
+                drawPairs(Array(zip(origs, ts)), in: box, maxSize: style.fontSize, color: fg)
+                drawMarker(ctx.cgContext, size: size)
+                return
+            }
             if style.showOriginal && !original.isEmpty {
                 let oh = box.height * 0.3
                 drawFit(original, in: CGRect(x: box.minX, y: box.minY, width: box.width, height: oh),
@@ -213,6 +221,36 @@ final class PiPManager: NSObject, ObservableObject {
                                   blue: OwnFrameMarker.blue, alpha: 1).cgColor)
         cg.setLineWidth(w)
         cg.stroke(CGRect(origin: .zero, size: size).insetBy(dx: w / 2, dy: w / 2))
+    }
+
+    /// 原文、譯文交錯排，整體縮小字級直到放得下
+    private static func drawPairs(_ pairs: [(String, String)], in rect: CGRect, maxSize: CGFloat, color: UIColor) {
+        var size = maxSize
+        var text = NSAttributedString()
+        while true {
+            let s = NSMutableAttributedString()
+            let pOrig = NSMutableParagraphStyle()
+            pOrig.lineBreakMode = .byWordWrapping
+            pOrig.paragraphSpacingBefore = size * 0.35
+            let pTrans = NSMutableParagraphStyle()
+            pTrans.lineBreakMode = .byWordWrapping
+            pTrans.paragraphSpacing = 2
+            for (i, (o, t)) in pairs.enumerated() {
+                if i > 0 { s.append(NSAttributedString(string: "\n")) }
+                s.append(NSAttributedString(string: o + "\n", attributes: [
+                    .font: UIFont.systemFont(ofSize: max(size * 0.62, 11), weight: .regular),
+                    .foregroundColor: color.withAlphaComponent(0.55), .paragraphStyle: pOrig]))
+                s.append(NSAttributedString(string: t, attributes: [
+                    .font: UIFont.systemFont(ofSize: size, weight: .medium),
+                    .foregroundColor: color, .paragraphStyle: pTrans]))
+            }
+            text = s
+            let need = s.boundingRect(with: CGSize(width: rect.width, height: .greatestFiniteMagnitude),
+                                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
+            if need.height <= rect.height || size <= 14 { break }
+            size -= 2
+        }
+        text.draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], context: nil)
     }
 
     /// 自動縮小字級直到放得下

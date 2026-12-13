@@ -44,12 +44,14 @@ private struct Inner: View {
                     Text("""
                     1. 下面「螢幕廣播」開始直播
                     2. 開啟子母畫面，回到任何 App
-                    3. 在子母畫面上點一下叫出按鈕：
-                       中間鍵（⏸ 圖示）：全螢幕拍一張並翻譯
-                       右邊（往前 10 秒圖示）：換下一個範圍（上半／下半／字幕區／中間／自訂）並翻譯
-                       左邊（倒退 10 秒圖示）：用目前範圍再翻一次
-                       （iOS 不讓 App 改子母畫面的按鈕圖示，所以左右鍵是系統的 10 秒圖示，浮窗下方會標出每顆的用途）
-                    翻譯會貼在浮窗縮圖裡原文的位置。平常不會一直辨識，只有按鍵時才處理。
+                    3. 把子母畫面拖到要翻的字「正下方」，兩指可以把浮窗拉寬到跟文字一樣寬
+                    三種大小：小＝浮窗上面 1/3 螢幕高（預設，最快）、中＝浮窗上面半個螢幕、大＝全螢幕。小和中的寬度跟著浮窗。浮窗擋住的字拍不到，所以翻它上面
+                    「跟著浮窗即時翻」模式：不用按鍵，浮窗上面的字一變就自動翻
+                    「按鍵才翻」模式，在子母畫面上點一下叫出按鈕：
+                       中間鍵（⏸ 圖示）：用目前大小翻
+                       右邊（往前 10 秒圖示）：換大一級並翻譯
+                       左邊（倒退 10 秒圖示）：換小一級並翻譯
+                       （iOS 不讓 App 改子母畫面的按鈕圖示，浮窗下方會標出每顆的用途；按鈕幾秒後會自己消失）
                     """).font(.callout)
                 } header: { Text("怎麼用（不用回到本 App）") }
 
@@ -91,17 +93,17 @@ private struct Inner: View {
 
                 Section {
                     Picker("模式", selection: Binding(get: { m.manualMode }, set: { m.setManual($0) })) {
-                        Text("按鍵才截取").tag(true)
-                        Text("自動連續翻譯").tag(false)
+                        Text("按鍵才翻").tag(true)
+                        Text("跟著浮窗即時翻").tag(false)
                     }
                     .pickerStyle(.segmented)
-                    Picker("範圍", selection: Binding(get: { m.presetID }, set: { m.presetID = $0; m.applyPreset(); m.refreshPiP() })) {
+                    Picker("大小／範圍", selection: Binding(get: { m.presetID }, set: { m.presetID = $0; m.applyPreset(); m.refreshPiP() })) {
                         ForEach(RegionPreset.all) { Text($0.name).tag($0.id) }
                     }
                     Button("現在截取翻譯") { m.captureNow() }
                         .disabled(!m.broadcasting)
                 } header: { Text("2. 截取方式與範圍") } footer: {
-                    Text("在子母畫面按左右鍵也能切換範圍。「自動連續」適合看影片字幕。")
+                    Text("在子母畫面按左右鍵就能換小／中／大，不用回到本 App。上半部、下半部、字幕區、中間、自訂只能在這裡選。")
                 }
 
                 Section {
@@ -151,12 +153,24 @@ private struct Inner: View {
                         Text("字級：\(Int(m.fontSize))")
                         Slider(value: $m.fontSize, in: 16...72, step: 2)
                     }
-                    Toggle("同時顯示原文", isOn: $m.showOriginal)
+                    // 0：原文一句、譯文一句　1：只有大字譯文　2：截圖上把譯文貼在原文位置
+                    Picker("顯示方式", selection: Binding(
+                        get: { m.textOnly ? (m.showOriginal ? 0 : 1) : 2 },
+                        set: { v in
+                            m.textOnly = v != 2
+                            m.showOriginal = v == 0
+                        })) {
+                        Text("原文＋譯文").tag(0)
+                        Text("只有譯文").tag(1)
+                        Text("截圖貼譯文").tag(2)
+                    }
+                    .pickerStyle(.segmented)
                     Toggle("深色背景", isOn: $m.darkPiP)
                     Toggle("寬版比例（否則 4:3）", isOn: $m.pipWide)
                 }
                 .onChange(of: m.fontSize) { _, _ in m.refreshPiP() }
                 .onChange(of: m.showOriginal) { _, _ in m.refreshPiP() }
+                .onChange(of: m.textOnly) { _, _ in m.refreshPiP() }
                 .onChange(of: m.darkPiP) { _, _ in m.refreshPiP() }
                 .onChange(of: m.pipWide) { _, _ in m.applyPiPSize(); m.refreshPiP() }
 

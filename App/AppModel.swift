@@ -5,10 +5,14 @@ import Vision
 struct RegionPreset: Identifiable, Equatable {
     let id: Int
     let name: String
-    let rect: NormRect?          // nil = 使用者自訂範圍
+    let rect: NormRect?          // nil = 使用者自訂範圍（或跟著浮窗）
+    var nearSize: Double = 0     // >0：範圍是子母畫面正上方這個高度（螢幕的比例），由擴充看浮窗位置決定
+    var followsWindow: Bool { nearSize > 0 }
 
     static let all: [RegionPreset] = [
-        .init(id: 0, name: "全螢幕", rect: .full),
+        .init(id: 6, name: "小：浮窗上 1/3", rect: nil, nearSize: 1.0 / 3),
+        .init(id: 7, name: "中：浮窗上 1/2", rect: nil, nearSize: 0.5),
+        .init(id: 0, name: "大：全螢幕", rect: .full),
         .init(id: 1, name: "上半部", rect: NormRect(x: 0, y: 0, w: 1, h: 0.5)),
         .init(id: 2, name: "下半部", rect: NormRect(x: 0, y: 0.5, w: 1, h: 0.5)),
         .init(id: 3, name: "字幕區", rect: NormRect(x: 0, y: 0.7, w: 1, h: 0.3)),
@@ -81,11 +85,15 @@ final class AppModel: ObservableObject {
 
     @AppStorage("engine") var engineRaw = Engine.auto.rawValue
     @AppStorage("fontSize") var fontSize = 34.0
-    @AppStorage("showOriginal") var showOriginal = false
+    // 換新的 key：這版預設改成「原文一句、譯文一句」
+    @AppStorage("showOriginalPairs") var showOriginal = true
+    /// 子母畫面只顯示大字譯文（不放截圖）
+    @AppStorage("textOnly") var textOnly = true
     @AppStorage("darkPiP") var darkPiP = true
     @AppStorage("pipWide") var pipWide = true
     @AppStorage("manualMode") var manualMode = true
-    @AppStorage("presetID") var presetID = 0
+    // 換新的 key：舊版存的是「全螢幕」，這版預設改成最小、最快的「小」
+    @AppStorage("sizePresetID") var presetID = 6
     @AppStorage("savedRegion") private var savedRegion = ""
     @AppStorage("interval") private var savedInterval = 0.8
     @AppStorage("langHint") private var savedLangHint = "auto"
@@ -117,6 +125,8 @@ final class AppModel: ObservableObject {
     /// 用現在的時間算，不用每秒更新的 now（App 剛從背景醒來時 now 可能是舊的）
     var broadcasting: Bool { Date().timeIntervalSince(lastHeartbeat) < 6 }
     var preset: RegionPreset { RegionPreset.all.first { $0.id == presetID } ?? RegionPreset.all[0] }
+    /// 目前範圍的矩形；「浮窗上方」由擴充決定，這裡先給全螢幕當備用
+    var presetRegion: NormRect { preset.followsWindow ? .full : (preset.rect ?? customRegion) }
 
     func start() {
         guard !started else { return }
@@ -124,7 +134,8 @@ final class AppModel: ObservableObject {
         config.interval = savedInterval
         config.langHint = savedLangHint
         config.manual = manualMode
-        config.region = preset.rect ?? customRegion
+        config.region = presetRegion
+        config.nearSize = preset.nearSize
 
         let dev = UIDevice.current
         Diag.log("App 啟動：\(versionText)，iOS \(dev.systemVersion)")
@@ -223,11 +234,11 @@ final class AppModel: ObservableObject {
 
     // MARK: - 子母畫面按鈕 / 捷徑
 
-    /// ▶：手動模式＝全螢幕截取翻譯；自動模式＝繼續
+    /// ▶：手動模式＝用目前大小翻（小／中是浮窗上方那一塊，浮窗到哪翻到哪）；自動模式＝繼續
     func playPressed() {
         Diag.log("按了子母畫面中間鍵")
         if manualMode {
-            captureNow(.full)
+            captureNow()
             pip.setPausedIcon(false)      // 保持「播放中」，按鈕才會自己消失、不擋譯文
         } else {
             config.paused = false
@@ -238,7 +249,7 @@ final class AppModel: ObservableObject {
     }
 
     func pausePressed() {
-        // 手動模式中間鍵顯示 ⏸，按下去一樣是全螢幕翻譯
+        // 手動模式中間鍵顯示 ⏸，按下去一樣是用目前大小翻
         if manualMode { playPressed(); return }
         config.paused = true
         pushConfig()
@@ -247,14 +258,15 @@ final class AppModel: ObservableObject {
     }
 
     /// 截取目前畫面並翻譯（子母畫面 ▶ ⏪ ⏩、App 內按鈕都走這裡）
-    /// region 沒給就用目前選的範圍
+    /// region 沒給就用目前選的大小／範圍；小、中由擴充看浮窗位置決定範圍
     func captureNow(_ region: NormRect? = nil) {
-        let r = region ?? preset.rect ?? customRegion
+        let near = region == nil && preset.followsWindow
+        let r = near ? NormRect.full : (region ?? presetRegion)
         guard broadcasting else {
             if UIScreen.main.isCaptured && !otherRecording {
                 // 螢幕還在錄（廣播多半還在跑），只是訊號暫時斷了：重開連接埠，等它連回來就馬上截取
                 Diag.log("按鍵時收不到廣播訊號（最後一次是 \(secondsSinceHeartbeat)），重新連線中，連上就截取", .warn)
-                pendingRegion = r
+                pendingRegion = region
                 pendingSince = Date()
                 restartListener(nil)
                 notice = ""
@@ -271,7 +283,7 @@ final class AppModel: ObservableObject {
         refreshPiP()
         Diag.log("送出截取指令（\(region == NormRect.full ? "全螢幕" : preset.name)，\(appOCR ? "主程式辨識" : "擴充辨識")）")
         captureSentAt = Date()
-        server.send(LinkMessage(type: "capture", region: r, appOCR: appOCR))
+        server.send(LinkMessage(type: "capture", region: r, appOCR: appOCR, nearSize: near ? preset.nearSize : nil))
         // 沒回應時恢復標題，並告訴使用者
         let sent = captureSentAt
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
@@ -329,36 +341,40 @@ final class AppModel: ObservableObject {
         bgTask = .invalid
     }
 
-    /// 手動模式：⏩ 換到下一個範圍並翻譯，⏪ 用目前範圍再翻一次
-    /// 自動模式：⏪ ⏩ 切換範圍
+    /// 子母畫面輪替的三種大小：小（浮窗上 1/3）→ 中（浮窗上 1/2）→ 大（全螢幕）
+    static let sizeOrder = [6, 7, 0]
+
+    /// ⏩ 換大一級、⏪ 換小一級（到底就停在那一級）。手動模式換完馬上翻；自動模式只換大小
     func cyclePreset(_ d: Int) {
-        Diag.log(d > 0 ? "按了子母畫面右邊鍵（換範圍）" : "按了子母畫面左邊鍵（再翻一次）")
-        if manualMode {
-            if d > 0 {
-                // ▶ 已經是全螢幕，所以 ⏩ 只在其他範圍之間輪流
-                let list = RegionPreset.all.filter { $0.id != 0 }
-                let i = list.firstIndex { $0.id == presetID } ?? -1
-                presetID = list[(i + 1) % list.count].id
-                applyPreset()
-            }
-            captureNow()
-            return
+        Diag.log(d > 0 ? "按了子母畫面右邊鍵（換大一級）" : "按了子母畫面左邊鍵（換小一級）")
+        let list = Self.sizeOrder
+        let next: Int
+        if let i = list.firstIndex(of: presetID) {
+            next = list[min(max(i + d, 0), list.count - 1)]
+        } else {
+            // 目前是在 App 裡選的其他範圍：右鍵從「小」開始，左鍵也回到「小」
+            next = list[0]
         }
-        let n = RegionPreset.all.count
-        let i = RegionPreset.all.firstIndex { $0.id == presetID } ?? 0
-        presetID = RegionPreset.all[((i + d) % n + n) % n].id
+        presetID = next
         applyPreset()
-        refreshPiP()
+        if manualMode { captureNow() } else { refreshPiP() }
     }
 
     func applyPreset() {
-        config.region = preset.rect ?? customRegion
+        config.region = presetRegion
+        config.nearSize = preset.nearSize
         pushConfig()
     }
 
     func setManual(_ m: Bool) {
         manualMode = m
-        if !m { overlay = nil }
+        if !m {
+            overlay = nil
+            // 即時翻譯預設跟著浮窗走
+            if !preset.followsWindow { presetID = 6 }
+            config.region = presetRegion
+            config.nearSize = preset.nearSize
+        }
         config.manual = m
         config.paused = false
         pushConfig()
@@ -405,19 +421,19 @@ final class AppModel: ObservableObject {
             if pendingSince != nil { return "廣播訊號中斷，重新連線中…" }
             if busy { return "辨識中…" }
             if lastTranslateOK == false { return "翻譯失敗，顯示原文（詳見 App 的診斷記錄）" }
-            if broadcasting { return "已連線　範圍：\(preset.name)" }
+            if broadcasting { return "已連線　\(preset.name)" }
             return otherRecording ? "錄影中，但收不到 PiP翻譯 的訊號" : "螢幕廣播未連線"
         }
         mode = config.paused ? "已暫停" : "自動"
-        return "範圍：\(preset.name)　\(mode)　左右鍵換範圍"
+        return "\(preset.name)　\(mode)　左右鍵換大小"
     }
 
     func refreshPiP() {
-        let placeholder = manualMode ? "點一下浮窗叫出按鈕，按中間鍵翻譯整個畫面" : ""
+        let placeholder = manualMode ? "把浮窗拖到要翻的字下面，點一下浮窗、按中間鍵翻譯" : ""
         var style = PiPManager.Style(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header)
         // 系統按鈕圖示改不了（左右是 10 秒圖示），在按鈕下方標出用途
-        if manualMode { style.legend = ["再翻「\(preset.name)」", "全螢幕翻譯", "換範圍翻譯"] }
-        if notice.isEmpty, manualMode, let o = overlay {
+        if manualMode { style.legend = ["換小一級", "翻「\(preset.name)」", "換大一級"] }
+        if notice.isEmpty, manualMode, !textOnly, let o = overlay {
             pip.showOverlay(image: o.image, crop: o.crop, blocks: o.blocks, style: style)
             return
         }
@@ -475,6 +491,7 @@ final class AppModel: ObservableObject {
             seq += 1
             let mySeq = seq
             original = paras.joined(separator: "\n")
+            translated = paras.isEmpty ? "" : "翻譯中…"   // 不要讓新原文配到上一次的譯文
             if paras.isEmpty {
                 translated = manualMode ? "（範圍內沒有找到英文或日文）" : ""
                 refreshPiP()
@@ -553,6 +570,7 @@ final class AppModel: ObservableObject {
         notice = ""
         busy = true
         overlay = Overlay(image: img, crop: crop, blocks: blocks)   // 翻譯好之前先顯示原文
+        if textOnly { translated = "翻譯中…" }
         refreshPiP()
         let lang = config.langHint == "auto" ? (ocrLang ?? "en") : config.langHint
         let t0 = Date()
