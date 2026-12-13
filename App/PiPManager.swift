@@ -67,6 +67,26 @@ final class PiPManager: NSObject, ObservableObject {
         var showOriginal = false
         var dark = true
         var header = ""     // 左上角小字：目前範圍、模式
+        var legend: [String] = []   // 三顆系統按鈕（左、中、右）的用途，畫在按鈕下方
+    }
+
+    /// 系統把三顆按鈕排在浮窗中間一列，約在寬度的 28%、50%、72%
+    private static let buttonX: [CGFloat] = [0.28, 0.5, 0.72]
+
+    private static func drawLegend(_ labels: [String], in rect: CGRect, totalWidth: CGFloat, dark: Bool) {
+        let para = NSMutableParagraphStyle()
+        para.alignment = .center
+        para.lineBreakMode = .byWordWrapping
+        let colW = totalWidth * 0.22
+        for (i, t) in labels.prefix(3).enumerated() {
+            let cx = totalWidth * buttonX[i]
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 22, weight: .semibold),
+                .foregroundColor: dark ? UIColor.systemYellow : UIColor.systemOrange, .paragraphStyle: para]
+            ("↑\n" + t as NSString).draw(with: CGRect(x: cx - colW / 2, y: rect.minY, width: colW, height: rect.height),
+                                         options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                         attributes: attrs, context: nil)
+        }
     }
 
     func show(translated: String, original: String, style: Style) {
@@ -94,6 +114,13 @@ final class PiPManager: NSObject, ObservableObject {
                 box.size.height -= 22
             }
 
+            if !style.legend.isEmpty {
+                // 中間那列留給系統按鈕，下方畫用途；文字只放在按鈕上方
+                let legendTop = size.height * 0.66
+                drawLegend(style.legend, in: CGRect(x: 0, y: legendTop, width: size.width,
+                                                    height: size.height - legendTop - 12), totalWidth: size.width, dark: style.dark)
+                box.size.height = size.height * 0.36 - box.minY
+            }
             if style.showOriginal && !original.isEmpty {
                 let oh = box.height * 0.3
                 drawFit(original, in: CGRect(x: box.minX, y: box.minY, width: box.width, height: oh),
@@ -122,7 +149,8 @@ final class PiPManager: NSObject, ObservableObject {
         let scale = outW / max(src.width, 1)
         let headerH: CGFloat = 34
         let imgH = min(max((src.height * scale).rounded(), 120), 1600)
-        let size = CGSize(width: outW, height: imgH + headerH)
+        let legendH: CGFloat = style.legend.isEmpty ? 0 : 64
+        let size = CGSize(width: outW, height: imgH + headerH + legendH)
 
         let fmt = UIGraphicsImageRendererFormat()
         fmt.scale = 1
@@ -155,6 +183,11 @@ final class PiPManager: NSObject, ObservableObject {
                 UIBezierPath(roundedRect: r, cornerRadius: 4).fill()
                 let maxSize = max(min(style.fontSize, r.height * 0.8), 12)
                 drawFit(b.text, in: r.insetBy(dx: 2, dy: 1), maxSize: maxSize, color: fg)
+            }
+
+            if legendH > 0 {
+                drawLegend(style.legend, in: CGRect(x: 0, y: headerH + imgH + 2, width: outW, height: legendH - 4),
+                           totalWidth: outW, dark: style.dark)
             }
 
             // 上方提示列

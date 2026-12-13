@@ -134,7 +134,7 @@ final class AppModel: ObservableObject {
     /// region 沒給就用目前選的範圍
     func captureNow(_ region: NormRect? = nil) {
         guard broadcasting else {
-            notice = "還沒連上螢幕廣播：請回到 PiP翻譯，按「1. 螢幕廣播」的紅色按鈕 → 選 PiP翻譯 → 開始直播"
+            notice = "螢幕廣播沒有在跑，翻不了。回到 PiP翻譯 按紅色按鈕 → 選 PiP翻譯 → 開始直播。iPhone 的「螢幕錄影」開著時不能同時廣播，要先停掉。"
             refreshPiP()
             return
         }
@@ -222,20 +222,24 @@ final class AppModel: ObservableObject {
         let mode: String
         if manualMode {
             if busy { return "辨識中…" }
-            return "▶ 全螢幕　⏪ 再翻「\(preset.name)」　⏩ 換範圍"
+            return broadcasting ? "已連線　範圍：\(preset.name)" : "螢幕廣播未連線"
         }
         mode = config.paused ? "已暫停" : "自動"
         return "範圍：\(preset.name)　\(mode)　⏪⏩ 換範圍"
     }
 
     func refreshPiP() {
-        let placeholder = manualMode ? "按子母畫面的 ▶ 截取目前畫面並翻譯" : ""
-        let style = PiPManager.Style(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header)
+        let placeholder = manualMode ? "點一下浮窗叫出按鈕，按中間 ▶ 翻譯整個畫面" : ""
+        var style = PiPManager.Style(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header)
+        // 系統按鈕圖示改不了（左右是 10 秒圖示），在按鈕下方標出用途
+        if manualMode { style.legend = ["再翻「\(preset.name)」", "全螢幕翻譯", "換範圍翻譯"] }
         if notice.isEmpty, manualMode, let o = overlay {
             pip.showOverlay(image: o.image, crop: o.crop, blocks: o.blocks, style: style)
             return
         }
         let text = !notice.isEmpty ? notice : (translated.isEmpty ? placeholder : translated)
+        // 文字畫面只有在提示／等待時才畫按鈕說明，有譯文時把空間留給譯文
+        if notice.isEmpty && !translated.isEmpty { style.legend = [] }
         pip.show(translated: text, original: notice.isEmpty ? original : "",
                  style: style)
     }
