@@ -236,7 +236,8 @@ class SampleHandler: RPBroadcastSampleHandler {
                     do {
                         let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
                         blocks = try TextOCR.blocks(handler: handler, image: CIImage(cvPixelBuffer: pb).oriented(o),
-                                                    ci: self.ci, region: r, langHint: cfg.langHint)
+                                                    ci: self.ci, region: r, langHint: cfg.langHint,
+                                                    log: { [weak self] in self?.log($0) })
                     } catch {
                         self.log("辨識失敗：\(error.localizedDescription)")
                     }

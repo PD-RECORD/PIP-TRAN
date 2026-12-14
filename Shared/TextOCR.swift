@@ -8,7 +8,8 @@ enum TextOCR {
 
     /// handler：已經設好方向的 Vision handler；image：同一張畫面（已轉正），用來找子母畫面的紫紅框
     static func blocks(handler: VNImageRequestHandler, image: CIImage, ci: CIContext,
-                       region r: NormRect, langHint: String, cpuOnly: Bool = false) throws -> [OCRBlock] {
+                       region r: NormRect, langHint: String, cpuOnly: Bool = false,
+                       log: ((String) -> Void)? = nil) throws -> [OCRBlock] {
         let req = VNRecognizeTextRequest()
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = true
@@ -35,7 +36,20 @@ enum TextOCR {
             if let own, own.contains(CGPoint(x: box.midX, y: box.midY)) { return nil }
             return (c.string, box)
         }
-        return group(lines)
+        // 直書日文（漫畫）：Vision 直接讀會讀成亂碼，另外排成橫書再讀。
+        // 讀到的直書範圍內，原本那次辨識的結果丟掉。
+        guard langHint != "en" else { return group(lines) }
+        let vertical = VerticalJA.read(image: image, ci: ci, region: r, exclude: own, cpuOnly: cpuOnly, log: log)
+        guard !vertical.isEmpty else { return group(lines) }
+        let vBoxes = vertical.map { CGRect(x: $0.box.x, y: $0.box.y, width: $0.box.w, height: $0.box.h) }
+        let rest = lines.filter { l in
+            let area = max(Double(l.1.width * l.1.height), 1e-9)
+            return !vBoxes.contains { v in
+                let i = v.intersection(l.1)
+                return !i.isNull && Double(i.width * i.height) / area > 0.3
+            }
+        }
+        return group(rest) + vertical
     }
 
     /// 「浮窗上方」範圍：子母畫面正上方、寬度跟著浮窗的一塊，高度＝螢幕的 size（例如 1/3）。

@@ -564,7 +564,8 @@ final class AppModel: ObservableObject {
                     let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
                     do {
                         blocks = try TextOCR.blocks(handler: handler, image: CIImage(cgImage: cg), ci: CIContext(),
-                                                    region: crop, langHint: hint, cpuOnly: true)
+                                                    region: crop, langHint: hint, cpuOnly: true,
+                                                    log: { Diag.log($0) })
                     } catch { err = error.localizedDescription }
                 } else { err = "截圖格式無法讀取" }
                 let ms = Int(Date().timeIntervalSince(t0) * 1000)

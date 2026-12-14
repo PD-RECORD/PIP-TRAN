@@ -29,6 +29,12 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
+      # 直書日文辨識的自我測試：在 Mac 上用同一份程式碼辨識 SelfTest/vertical_ja.png
+      - name: OCR self-test
+        run: |
+          swiftc -O -o ocrtest Shared/Link.swift Shared/TextOCR.swift Shared/VerticalJA.swift SelfTest/main.swift
+          ./ocrtest SelfTest/vertical_ja.png 準備 部屋 ありがとう
+
       - name: Build (unsigned)
         run: |
           set -o pipefail
