@@ -129,7 +129,8 @@ enum TextOCR {
         }
         return blocks.compactMap { b in
             let t = joinLines(b.lines)
-            guard !t.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+            // 只有數字、符號或一兩個字母的（例如表情旁的「2」）不值得翻
+            guard t.unicodeScalars.filter({ CharacterSet.letters.contains($0) }).count >= 3 else { return nil }
             return OCRBlock(text: t, box: NormRect(x: Double(b.box.minX), y: Double(b.box.minY),
                                                    w: Double(b.box.width), h: Double(b.box.height)))
         }

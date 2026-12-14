@@ -223,11 +223,12 @@ final class PiPManager: NSObject, ObservableObject {
         cg.stroke(CGRect(origin: .zero, size: size).insetBy(dx: w / 2, dy: w / 2))
     }
 
-    /// 原文、譯文交錯排，整體縮小字級直到放得下
-    private static func drawPairs(_ pairs: [(String, String)], in rect: CGRect, maxSize: CGFloat, color: UIColor) {
+    /// 原文、譯文交錯排。字級最多縮到 3/4，還放不下就從最上面的句子開始拿掉（留下靠近浮窗、最新的句子）
+    private static func drawPairs(_ all: [(String, String)], in rect: CGRect, maxSize: CGFloat, color: UIColor) {
+        let minSize = max(maxSize * 0.75, 18)
+        var pairs = all
         var size = maxSize
-        var text = NSAttributedString()
-        while true {
+        func build(_ size: CGFloat) -> NSAttributedString {
             let s = NSMutableAttributedString()
             let pOrig = NSMutableParagraphStyle()
             pOrig.lineBreakMode = .byWordWrapping
@@ -238,17 +239,24 @@ final class PiPManager: NSObject, ObservableObject {
             for (i, (o, t)) in pairs.enumerated() {
                 if i > 0 { s.append(NSAttributedString(string: "\n")) }
                 s.append(NSAttributedString(string: o + "\n", attributes: [
-                    .font: UIFont.systemFont(ofSize: max(size * 0.62, 11), weight: .regular),
+                    .font: UIFont.systemFont(ofSize: max(size * 0.6, 14), weight: .regular),
                     .foregroundColor: color.withAlphaComponent(0.55), .paragraphStyle: pOrig]))
                 s.append(NSAttributedString(string: t, attributes: [
-                    .font: UIFont.systemFont(ofSize: size, weight: .medium),
+                    .font: UIFont.systemFont(ofSize: size, weight: .semibold),
                     .foregroundColor: color, .paragraphStyle: pTrans]))
             }
-            text = s
-            let need = s.boundingRect(with: CGSize(width: rect.width, height: .greatestFiniteMagnitude),
-                                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
-            if need.height <= rect.height || size <= 14 { break }
-            size -= 2
+            return s
+        }
+        func height(_ a: NSAttributedString) -> CGFloat {
+            a.boundingRect(with: CGSize(width: rect.width, height: .greatestFiniteMagnitude),
+                           options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil).height
+        }
+        var text = build(size)
+        while height(text) > rect.height {
+            if size > minSize { size = max(size - 2, minSize) }
+            else if pairs.count > 1 { pairs.removeFirst() }
+            else { break }
+            text = build(size)
         }
         text.draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], context: nil)
     }
@@ -342,11 +350,17 @@ extension PiPManager: AVPictureInPictureSampleBufferPlaybackDelegate {
         }
     }
     func pictureInPictureControllerTimeRangeForPlayback(_ c: AVPictureInPictureController) -> CMTimeRange {
-        // 有限長度才會出現 ⏪ ⏩ 按鈕
-        CMTimeRange(start: .zero, duration: CMTime(seconds: 86_400, preferredTimescale: 1))
+        // 有限長度才會出現 ⏪ ⏩ 按鈕。
+        // 「現在」的播放時間是手機開機到現在的秒數，可能超過一天；範圍要包住現在，
+        // 不然系統以為已經播到結尾，⏩ 會變灰、按了沒反應。
+        let now = CMClockGetTime(CMClockGetHostTimeClock())
+        let day = CMTime(seconds: 86_400, preferredTimescale: 1)
+        return CMTimeRange(start: CMTimeSubtract(now, day), duration: CMTimeAdd(day, day))
     }
     func pictureInPictureControllerIsPlaybackPaused(_ c: AVPictureInPictureController) -> Bool { showsPaused }
-    func pictureInPictureController(_ c: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+    func pictureInPictureController(_ c: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+        Diag.log("子母畫面大小變成 \(newRenderSize.width)×\(newRenderSize.height)")
+    }
     func pictureInPictureController(_ c: AVPictureInPictureController, skipByInterval skipInterval: CMTime,
                                     completion completionHandler: @escaping () -> Void) {
         let dir = CMTimeGetSeconds(skipInterval) >= 0 ? 1 : -1

@@ -238,7 +238,7 @@ final class AppModel: ObservableObject {
     func playPressed() {
         Diag.log("按了子母畫面中間鍵")
         if manualMode {
-            captureNow()
+            afterShrink { self.captureNow() }
             pip.setPausedIcon(false)      // 保持「播放中」，按鈕才會自己消失、不擋譯文
         } else {
             config.paused = false
@@ -357,7 +357,7 @@ final class AppModel: ObservableObject {
         }
         presetID = next
         applyPreset()
-        if manualMode { captureNow() } else { refreshPiP() }
+        if manualMode { afterShrink { self.captureNow() } } else { refreshPiP() }
     }
 
     func applyPreset() {
@@ -411,8 +411,28 @@ final class AppModel: ObservableObject {
 
     func requestSnapshot() { server.send(LinkMessage(type: "requestSnapshot")) }
 
+    /// 平常（等待、翻譯中）用扁的小畫面；翻好後換成接近正方形的大畫面，
+    /// 子母畫面會跟著變高（拉到最寬時約半個螢幕），字也比較大
+    var smallPiPSize: CGSize { pipWide ? CGSize(width: 960, height: 400) : CGSize(width: 720, height: 540) }
+    static let bigPiPSize = CGSize(width: 720, height: 830)
+    /// 子母畫面現在是不是大畫面
+    private(set) var pipIsBig = false
+    /// 按鍵後先縮回小畫面、等縮好才截取，範圍才會在原本浮窗的上方
+    private var shrinking = false
+
     func applyPiPSize() {
-        pip.renderSize = pipWide ? CGSize(width: 960, height: 400) : CGSize(width: 720, height: 540)
+        pip.renderSize = pipIsBig ? Self.bigPiPSize : smallPiPSize
+    }
+
+    /// 手動模式按鍵：浮窗是大畫面時先縮回去，等 0.8 秒縮好再做
+    private func afterShrink(_ action: @escaping () -> Void) {
+        guard manualMode, pipIsBig else { action(); return }
+        shrinking = true
+        refreshPiP()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.shrinking = false
+            action()
+        }
     }
 
     var header: String {
@@ -430,6 +450,14 @@ final class AppModel: ObservableObject {
 
     func refreshPiP() {
         let placeholder = manualMode ? "把浮窗拖到要翻的字下面，點一下浮窗、按中間鍵翻譯" : ""
+        // 翻好的結果用大畫面；即時模式一直用大畫面（大小一直變的話，浮窗上方的範圍也會跟著跳）
+        let translating = translated.isEmpty || translated == "翻譯中…"
+        let big = !manualMode || (notice.isEmpty && !busy && !shrinking && !translating)
+        if big != pipIsBig {
+            pipIsBig = big
+            Diag.log(big ? "子母畫面放大顯示結果" : "子母畫面縮回小畫面")
+        }
+        applyPiPSize()
         var style = PiPManager.Style(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header)
         // 系統按鈕圖示改不了（左右是 10 秒圖示），在按鈕下方標出用途
         if manualMode { style.legend = ["換小一級", "翻「\(preset.name)」", "換大一級"] }
