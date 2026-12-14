@@ -16,6 +16,7 @@ class SampleHandler: RPBroadcastSampleHandler {
 
     private var config = ExtConfig()
     private var lastSentText = ""
+    private var lastNearDesc = ""     // 即時模式：上一次記錄的範圍，變了才寫進診斷記錄
     private var lastParagraphs: [String] = []
     private var lastLang = "en"
 
@@ -302,8 +303,15 @@ class SampleHandler: RPBroadcastSampleHandler {
         if cfg.nearSize > 0 {
             // 跟著子母畫面：每次都依浮窗現在的位置決定範圍；找不到浮窗就先不翻
             let own = TextOCR.findOwnWindow(CIImage(cvPixelBuffer: pb).oriented(o), ci: ci)
-            guard let near = TextOCR.regionNear(window: own, size: cfg.nearSize) else { return }
+            guard let near = TextOCR.regionNear(window: own, size: cfg.nearSize) else {
+                if lastNearDesc != "none" { lastNearDesc = "none"; log("即時模式：畫面裡找不到子母畫面，先不翻") }
+                return
+            }
             region = near.rect
+            let desc = String(format: "%@：高 %.0f%%～%.0f%%、寬 %.0f%%～%.0f%%", near.name,
+                              near.rect.y * 100, (near.rect.y + near.rect.h) * 100,
+                              near.rect.x * 100, (near.rect.x + near.rect.w) * 100)
+            if desc != lastNearDesc { lastNearDesc = desc; log("即時模式範圍　" + desc) }
         }
         let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: o, options: [:])
         let blocks = (try? TextOCR.blocks(handler: handler, image: CIImage(cvPixelBuffer: pb).oriented(o),

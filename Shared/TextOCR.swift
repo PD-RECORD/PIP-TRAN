@@ -75,20 +75,33 @@ enum TextOCR {
         var buf = [UInt8](repeating: 0, count: W * H * 4)
         ci.render(img, toBitmap: &buf, rowBytes: W * 4, bounds: e, format: .RGBA8,
                   colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-        var minX = W, minY = H, maxX = -1, maxY = -1, n = 0
+        // 先標出紫紅色的點。Discord 頭像等粉紅色也可能被標到，所以不能直接取所有點的外框
+        var hit = [Bool](repeating: false, count: W * H)
+        var rowCount = [Int](repeating: 0, count: H)
         for y in 0..<H {
             for x in 0..<W {
                 let i = (y * W + x) * 4
                 let rr = buf[i], g = buf[i + 1], b = buf[i + 2]
-                // 子母畫面的按鈕出現時，系統會把整個浮窗調暗，紫紅色會變暗，所以門檻放寬
-                if rr > 110 && b > 110 && g < 70 && abs(Int(rr) - Int(b)) < 70 {
-                    n += 1
-                    minX = min(minX, x); maxX = max(maxX, x)
-                    minY = min(minY, y); maxY = max(maxY, y)
+                // 子母畫面的按鈕出現時，系統會把整個浮窗調暗，紫紅色會變暗，所以亮度門檻放寬；
+                // 但綠色要很低、紅藍要接近，才不會把粉紅色當成外框
+                if rr > 100 && b > 100 && g < 60 && abs(Int(rr) - Int(b)) < 50 {
+                    hit[y * W + x] = true
+                    rowCount[y] += 1
                 }
             }
         }
-        guard n >= 60, maxX > minX, maxY > minY else { return nil }
+        // 外框的上下兩條邊是長長的橫線：同一列至少有畫面寬度 20% 的紫紅點
+        let lineRows = (0..<H).filter { rowCount[$0] >= max(W / 5, 8) }
+        guard let minY = lineRows.first, let maxY = lineRows.last, maxY - minY >= 4 else { return nil }
+        // 左右兩條邊：在上下邊之間，同一行至少有一半高度是紫紅點
+        let need = max((maxY - minY) / 2, 3)
+        var lineCols: [Int] = []
+        for x in 0..<W {
+            var c = 0
+            for y in minY...maxY where hit[y * W + x] { c += 1 }
+            if c >= need { lineCols.append(x) }
+        }
+        guard let minX = lineCols.first, let maxX = lineCols.last, maxX - minX >= 8 else { return nil }
         // CIImage 的點陣圖第一列是畫面最上方
         let pad = 2.0
         return CGRect(x: (Double(minX) - pad) / Double(W), y: (Double(minY) - pad) / Double(H),
