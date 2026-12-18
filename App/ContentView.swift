@@ -165,6 +165,7 @@ private struct Inner: View {
                         Text("截圖貼譯文").tag(2)
                     }
                     .pickerStyle(.segmented)
+                    Toggle("原文直書時，譯文也直書", isOn: $m.verticalOut)
                     Toggle("深色背景", isOn: $m.darkPiP)
                     Toggle("寬版比例（否則 4:3）", isOn: $m.pipWide)
                 }
@@ -172,6 +173,7 @@ private struct Inner: View {
                 .onChange(of: m.showOriginal) { _, _ in m.refreshPiP() }
                 .onChange(of: m.textOnly) { _, _ in m.refreshPiP() }
                 .onChange(of: m.darkPiP) { _, _ in m.refreshPiP() }
+                .onChange(of: m.verticalOut) { _, _ in m.refreshPiP() }
                 .onChange(of: m.pipWide) { _, _ in m.applyPiPSize(); m.refreshPiP() }
 
                 Section("最近辨識結果") {

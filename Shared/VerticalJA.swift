@@ -63,7 +63,7 @@ enum VerticalJA {
                 x: r.x + Double(b.box.x0) / Double(gray.w) * r.w,
                 y: r.y + Double(b.box.y0) / Double(gray.h) * r.h,
                 w: Double(b.box.w) / Double(gray.w) * r.w,
-                h: Double(b.box.h) / Double(gray.h) * r.h)))
+                h: Double(b.box.h) / Double(gray.h) * r.h), vertical: true))
         }
         log?(String(format: "直書日文：找到 %d 塊可能的直書字、讀出 %d 段（找字 %d 毫秒，辨識 %d 毫秒）",
                     blocks.count, out.count,

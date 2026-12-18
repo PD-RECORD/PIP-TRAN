@@ -90,6 +90,10 @@ final class AppModel: ObservableObject {
     /// 子母畫面只顯示大字譯文（不放截圖）
     @AppStorage("textOnly") var textOnly = true
     @AppStorage("darkPiP") var darkPiP = true
+    /// 原文是直書（漫畫）時，譯文也直書顯示
+    @AppStorage("verticalOut") var verticalOut = true
+    /// 最近一次辨識的原文大部分是直書
+    private var sourceVertical = false
     @AppStorage("pipWide") var pipWide = true
     @AppStorage("manualMode") var manualMode = true
     // 換新的 key：舊版存的是「全螢幕」，這版預設改成最小、最快的「小」
@@ -461,6 +465,8 @@ final class AppModel: ObservableObject {
         var style = PiPManager.Style(fontSize: fontSize, showOriginal: showOriginal, dark: darkPiP, header: header)
         // 系統按鈕圖示改不了（左右是 10 秒圖示），在按鈕下方標出用途
         if manualMode { style.legend = ["換小一級", "翻「\(preset.name)」", "換大一級"] }
+        // 提示文字一律橫書；只有真的翻譯結果才跟著原文直書
+        style.vertical = verticalOut && sourceVertical && notice.isEmpty && !translated.isEmpty
         if notice.isEmpty, manualMode, !textOnly, let o = overlay {
             pip.showOverlay(image: o.image, crop: o.crop, blocks: o.blocks, style: style)
             return
@@ -519,6 +525,7 @@ final class AppModel: ObservableObject {
             seq += 1
             let mySeq = seq
             original = paras.joined(separator: "\n")
+            sourceVertical = m.vertical ?? false
             translated = paras.isEmpty ? "" : "翻譯中…"   // 不要讓新原文配到上一次的譯文
             if paras.isEmpty {
                 translated = manualMode ? "（範圍內沒有找到英文或日文）" : ""
@@ -589,6 +596,7 @@ final class AppModel: ObservableObject {
         lastCaptureOK = true
         lastCaptureText = "\(blocks.count) 段文字\(msText)"
         original = blocks.map(\.text).joined(separator: "\n")
+        sourceVertical = TextOCR.mostlyVertical(blocks)
         if blocks.isEmpty {
             busy = false
             overlay = Overlay(image: img, crop: crop, blocks: [])

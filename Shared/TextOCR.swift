@@ -167,6 +167,13 @@ enum TextOCR {
         return (0x3000...0x30FF).contains(s) || (0x3400...0x9FFF).contains(s) || (0xFF00...0xFFEF).contains(s)
     }
 
+    /// 大部分文字是直書（以字數計）
+    static func mostlyVertical(_ blocks: [OCRBlock]) -> Bool {
+        let v = blocks.filter { $0.vertical == true }.reduce(0) { $0 + $1.text.count }
+        let all = blocks.reduce(0) { $0 + $1.text.count }
+        return all > 0 && v * 2 > all
+    }
+
     static func detectLang(_ s: String) -> String {
         var kana = 0, han = 0, latin = 0
         for u in s.unicodeScalars {

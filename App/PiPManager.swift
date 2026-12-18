@@ -73,6 +73,7 @@ final class PiPManager: NSObject, ObservableObject {
         var dark = true
         var header = ""     // 左上角小字：目前範圍、模式
         var legend: [String] = []   // 三顆系統按鈕（左、中、右）的用途，畫在按鈕下方
+        var vertical = false        // 原文是直書：譯文也直書（由右到左一欄一欄）
     }
 
     /// 系統把三顆按鈕排在浮窗中間一列，約在寬度的 28%、50%、72%
@@ -128,6 +129,19 @@ final class PiPManager: NSObject, ObservableObject {
             }
             let origs = original.components(separatedBy: "\n").filter { !$0.isEmpty }
             let ts = translated.components(separatedBy: "\n")
+            if style.vertical {
+                // 原文是直書：譯文也直書，一段一段由右到左排；開「原文＋譯文」時原文小字排在譯文右邊
+                let groups: [VGroup]
+                if style.showOriginal && !origs.isEmpty && origs.count == ts.count {
+                    groups = zip(origs, ts).map { VGroup(original: $0.0, text: $0.1) }
+                } else {
+                    groups = ts.filter { !$0.isEmpty }.map { VGroup(original: nil, text: $0) }
+                }
+                drawVerticalGroups(groups, in: box, maxSize: style.fontSize,
+                                   minSize: max(style.fontSize * 0.6, 16), color: fg, dropOld: true)
+                drawMarker(ctx.cgContext, size: size)
+                return
+            }
             if style.showOriginal && !origs.isEmpty && origs.count == ts.count {
                 // 原文一句（小字、淡色）、譯文一句（大字），看得出翻了哪幾句
                 drawPairs(Array(zip(origs, ts)), in: box, maxSize: style.fontSize, color: fg)
@@ -194,6 +208,13 @@ final class PiPManager: NSObject, ObservableObject {
                 guard !r.isNull, r.width > 4, r.height > 4 else { continue }
                 bg.setFill()
                 UIBezierPath(roundedRect: r, cornerRadius: 4).fill()
+                if style.vertical && b.vertical == true {
+                    // 直書的對話框：譯文也直書貼回去
+                    drawVerticalGroups([VGroup(original: nil, text: b.text)], in: r.insetBy(dx: 2, dy: 2),
+                                       maxSize: max(min(style.fontSize, r.width * 0.8), 12), minSize: 10,
+                                       color: fg, dropOld: false)
+                    continue
+                }
                 let maxSize = max(min(style.fontSize, r.height * 0.8), 12)
                 drawFit(b.text, in: r.insetBy(dx: 2, dy: 1), maxSize: maxSize, color: fg)
             }
@@ -259,6 +280,97 @@ final class PiPManager: NSObject, ObservableObject {
             text = build(size)
         }
         text.draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], context: nil)
+    }
+
+    // MARK: - 直書
+
+    struct VGroup {
+        var original: String?
+        var text: String
+    }
+
+    /// 直書時標點換成直排用的字形
+    static let verticalForms: [Character: Character] = [
+        "，": "︐", ",": "︐", "、": "︑", "。": "︒", "：": "︓", ":": "︓", "；": "︔", ";": "︔",
+        "！": "︕", "!": "︕", "？": "︖", "?": "︖",
+        "「": "﹁", "」": "﹂", "『": "﹃", "』": "﹄", "“": "﹁", "”": "﹂", "‘": "﹃", "’": "﹄",
+        "（": "︵", "）": "︶", "(": "︵", ")": "︶", "【": "︻", "】": "︼", "《": "︽", "》": "︾",
+        "〈": "︿", "〉": "﹀", "…": "︙", "⋯": "︙", "—": "︱", "―": "︱", "ー": "︱", "－": "︱",
+        "～": "︴", "~": "︴",
+    ]
+
+    /// 一段文字切成直書的欄：每欄最多 n 個字，遇到換行就換欄
+    static func vColumns(_ text: String, perCol n: Int) -> [[Character]] {
+        var cols: [[Character]] = []
+        var cur: [Character] = []
+        for ch in text {
+            if ch == "\n" { if !cur.isEmpty { cols.append(cur); cur = [] }; continue }
+            if ch.isWhitespace && cur.isEmpty { continue }
+            cur.append(verticalForms[ch] ?? ch)
+            if cur.count >= n { cols.append(cur); cur = [] }
+        }
+        if !cur.isEmpty { cols.append(cur) }
+        return cols
+    }
+
+    private struct VItem {
+        var cols: [[Character]]
+        var size: CGFloat
+        var color: UIColor
+        var weight: UIFont.Weight
+        var gapAfter: CGFloat
+    }
+
+    /// 直書：每段由上往下寫，寫滿一欄換到左邊一欄，段落由右到左排。
+    /// 放不下時先縮小字（最小到 minSize），再放不下就從最前面（最右邊）的段落拿掉（dropOld）
+    private static func drawVerticalGroups(_ all: [VGroup], in rect: CGRect, maxSize: CGFloat, minSize: CGFloat,
+                                           color: UIColor, dropOld: Bool) {
+        guard rect.width > 4, rect.height > 4 else { return }
+        var groups = all
+        var size = maxSize
+        func layout(_ s: CGFloat) -> (width: CGFloat, items: [VItem]) {
+            var items: [VItem] = []
+            var w: CGFloat = 0
+            for (gi, g) in groups.enumerated() {
+                if let o = g.original, !o.isEmpty {
+                    let os = max(s * 0.6, 11)
+                    let cols = vColumns(o, perCol: max(1, Int(rect.height / (os * 1.05))))
+                    items.append(VItem(cols: cols, size: os, color: color.withAlphaComponent(0.55),
+                                       weight: .regular, gapAfter: s * 0.15))
+                    w += CGFloat(cols.count) * os * 1.2 + s * 0.15
+                }
+                let cols = vColumns(g.text, perCol: max(1, Int(rect.height / (s * 1.05))))
+                let gap = gi == groups.count - 1 ? 0 : s * 0.6
+                items.append(VItem(cols: cols, size: s, color: color, weight: .semibold, gapAfter: gap))
+                w += CGFloat(cols.count) * s * 1.2 + gap
+            }
+            return (w, items)
+        }
+        var l = layout(size)
+        while l.width > rect.width {
+            if size > minSize { size = max(size - 2, minSize) }
+            else if dropOld && groups.count > 1 { groups.removeFirst() }
+            else { break }
+            l = layout(size)
+        }
+        var x = rect.maxX
+        for it in l.items {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: it.size, weight: it.weight), .foregroundColor: it.color]
+            let colW = it.size * 1.2, cell = it.size * 1.05
+            for col in it.cols {
+                x -= colW
+                if x < rect.minX - 1 { return }   // 放不下的欄不畫
+                for (k, ch) in col.enumerated() {
+                    let s = String(ch) as NSString
+                    let sz = s.size(withAttributes: attrs)
+                    s.draw(at: CGPoint(x: x + (colW - sz.width) / 2,
+                                       y: rect.minY + CGFloat(k) * cell + (cell - sz.height) / 2),
+                           withAttributes: attrs)
+                }
+            }
+            x -= it.gapAfter
+        }
     }
 
     /// 自動縮小字級直到放得下

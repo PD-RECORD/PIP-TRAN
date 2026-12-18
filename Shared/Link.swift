@@ -43,6 +43,7 @@ struct ExtConfig: Codable, Equatable {
 struct OCRBlock: Codable, Equatable {
     var text: String
     var box: NormRect
+    var vertical: Bool? = nil         // true：原文是直書（漫畫對話框），譯文也可以直書顯示
 }
 
 struct LinkMessage: Codable {
@@ -58,6 +59,7 @@ struct LinkMessage: Codable {
     var frames: Int? = nil            // hello / heartbeat：擴充至今收到幾張畫面
     var ms: Int? = nil                // captured：辨識花了幾毫秒
     var appOCR: Bool? = nil           // capture：true＝只回傳清楚的截圖，由主程式辨識
+    var vertical: Bool? = nil         // ocr：大部分原文是直書
     var nearSize: Double? = nil       // capture：>0＝範圍由擴充依子母畫面的位置決定，翻浮窗上方這個高度
 }
 

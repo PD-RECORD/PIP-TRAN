@@ -18,6 +18,7 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var lastSentText = ""
     private var lastNearDesc = ""     // 即時模式：上一次記錄的範圍，變了才寫進診斷記錄
     private var lastParagraphs: [String] = []
+    private var lastVertical = false
     private var lastLang = "en"
 
     /// 上一次按鍵截取的畫面（JPEG），主程式用來讓使用者框自訂範圍
@@ -144,7 +145,8 @@ class SampleHandler: RPBroadcastSampleHandler {
                 self.pendingLogs.removeAll()
                 // 重新連上時補送最新結果
                 if !self.lastParagraphs.isEmpty {
-                    lc.send(LinkMessage(type: "ocr", paragraphs: self.lastParagraphs, lang: self.lastLang))
+                    lc.send(LinkMessage(type: "ocr", paragraphs: self.lastParagraphs, lang: self.lastLang,
+                                        vertical: self.lastVertical))
                 }
             case .failed(let e), .waiting(let e):
                 if self.lastLinkError != e.localizedDescription {
@@ -322,9 +324,10 @@ class SampleHandler: RPBroadcastSampleHandler {
         guard joined != lastSentText else { return }
         lastSentText = joined
         lastParagraphs = paragraphs
+        lastVertical = TextOCR.mostlyVertical(blocks)
         lastLang = TextOCR.detectLang(joined)
         if connected {
-            sendToApp(LinkMessage(type: "ocr", paragraphs: paragraphs, lang: lastLang))
+            sendToApp(LinkMessage(type: "ocr", paragraphs: paragraphs, lang: lastLang, vertical: lastVertical))
         } else {
             lastSentText = ""   // 沒送出，下次再送
         }
