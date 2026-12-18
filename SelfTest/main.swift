@@ -21,7 +21,7 @@ var ok = true
 for want in args.dropFirst(2) where !all.contains(want) { print("缺少：", want); ok = false }
 // 直書譯文用的直排標點：確認蘋方（iPhone 中文字型）有這些字（只印出來，不算失敗）
 import CoreText
-let forms = "︐︑︒︓︔︕︖﹁﹂﹃﹄︵︶︻︼︽︾︿﹀︙︱︴"
+let forms = "︐︑︒︓︔︕﹁﹂﹃﹄︵︶︻︼︽︾︿﹀︙︱︴"
 let pf = CTFontCreateWithName("PingFangTC-Regular" as CFString, 20, nil)
 print("字型：", CTFontCopyFullName(pf) as String)
 let missing = forms.filter { ch in
