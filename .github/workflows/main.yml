@@ -9,6 +9,9 @@ on:
         default: "tw.personal.pipxlate"
   push:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15
@@ -26,6 +29,12 @@ jobs:
       - name: Generate project
         run: xcodegen generate
 
+      # 直書日文辨識的自我測試：在 Mac 上用同一份程式碼辨識 SelfTest/vertical_ja.png
+      - name: OCR self-test
+        run: |
+          swiftc -O -o ocrtest Shared/Link.swift Shared/TextOCR.swift Shared/VerticalJA.swift SelfTest/main.swift
+          ./ocrtest SelfTest/vertical_ja.png 準備 部屋 ありがとう
+
       - name: Build (unsigned)
         run: |
           set -o pipefail
@@ -37,6 +46,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             BASE_BUNDLE_ID="$BUNDLE_ID" \
+            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             build | tee build.log | grep -E "error:|warning: .*deprecated|BUILD" || true
           test -d build/Build/Products/Release-iphoneos/PiPTranslator.app
@@ -58,6 +68,24 @@ jobs:
         with:
           name: PiPTranslator-ipa
           path: PiPTranslator.ipa
+
+      # 每次編譯成功都放到 GitHub Release，手機上點連結就能直接下載 .ipa（不用登入、不用解壓縮）
+      # main 分支是正式版（/releases/latest/download/PiPTranslator.ipa 會指向最新一版），其他分支標成預先發行版
+      - name: Publish IPA to GitHub Release
+        # 只想確認能編譯、還不要給使用者的版本，在 commit 訊息加 [no-release]
+        if: ${{ !contains(github.event.head_commit.message, '[no-release]') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -m1 'MARKETING_VERSION' project.yml | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="v${VER}-build${{ github.run_number }}"
+          PRE=""
+          [ "${{ github.ref_name }}" = "main" ] || PRE="--prerelease"
+          gh release create "$TAG" PiPTranslator.ipa \
+            --target "${{ github.sha }}" \
+            --title "PiP翻譯 ${VER}（第 ${{ github.run_number }} 版）" \
+            --notes "分支：${{ github.ref_name }}，commit：${{ github.sha }}。用 Sideloadly 安裝 PiPTranslator.ipa。" \
+            $PRE
 
       - uses: actions/upload-artifact@v4
         if: failure()
